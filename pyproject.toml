@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dexx-agente-soc"
+version = "0.2.0"
+description = "Agente defensivo de cibersegurança: orquestrador + ferramentas com permissão, aprovação humana e auditoria hash-chain."
+requires-python = ">=3.10"
+license = { text = "MIT" }
+
+[project.scripts]
+dexx-agente-soc = "dexx_agente_soc.cli:main"
+
+[tool.setuptools]
+packages = ["dexx_agente_soc"]
