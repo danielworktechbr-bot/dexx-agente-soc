@@ -65,3 +65,58 @@ def test_iniciar_com_web_opcional():
     findings = Orchestrator().iniciar(ALVO, auth(), "Daniel", web=["tls", "dns"])
     tools = [f.tool for f in findings]
     assert "web-tls" in tools and "web-dns" in tools
+
+def _runner_erro(exc):
+    def runner(alvo, **opcoes):
+        raise exc
+    return runner
+
+@pytest.mark.parametrize("perfil", ["tls", "http", "dns"])
+def test_erro_rede_vira_indisponivel_sem_crash(perfil):
+    # Regressão 19/12: TimeoutError em _tls_real derrubava a rodada
+    # autônoma inteira com traceback. Agora vira achado declarado.
+    agent = Orchestrator()
+    f = agent.web_check(perfil, ALVO, auth(), "Daniel", executar=True,
+                        runner=_runner_erro(TimeoutError("timed out")))
+    assert "INDISPONÍVEL" in f.title
+    assert f.risk == 40  # não verificado != seguro (0) nem vuln confirmada
+    assert f.evidence["indisponivel"] is True
+    assert f.evidence["dry_run"] is False
+    assert "TimeoutError" in f.evidence["erro"]
+    assert any("Nenhum dado foi inventado" in r for r in f.reasons)
+    assert agent.audit.verify() is True
+    assert any(r["action"] == "web_indisponivel"
+               for r in agent.audit.records)
+
+@pytest.mark.parametrize("exc", [ConnectionRefusedError(111, "recusada"),
+                                 OSError("rede inalcançável")])
+def test_outros_erros_oserror_tambem_indisponivel(exc):
+    f = Orchestrator().web_check("tls", ALVO, auth(), "Daniel",
+                                 executar=True, runner=_runner_erro(exc))
+    assert "INDISPONÍVEL" in f.title and f.risk == 40
+
+def test_http_e_https_fora_do_ar_indisponivel():
+    # _http_real captura por esquema; os dois com erro não pode virar
+    # "sem cabeçalhos de segurança" (dado que nunca foi coletado).
+    dados = {"http": {"erro": "TimeoutError: timed out"},
+             "https": {"erro": "ConnectionRefusedError: recusada"}}
+    f = Orchestrator().web_check("http", ALVO, auth(), "Daniel",
+                                 executar=True, runner=lambda alvo: dados)
+    assert "INDISPONÍVEL" in f.title and f.risk == 40
+    assert "TimeoutError" in f.evidence["erro"]
+
+def test_rodada_autonoma_continua_apos_timeout_web(tmp_path):
+    from dexx_agente_soc.autonomo import (PlanoAutonomo, RegistroRodadas,
+                                          executar_rodada)
+    plano = PlanoAutonomo(
+        cliente="Lab Proprio", alvos=["192.168.1.5"],
+        perfis=["tls", "http", "dns"], autorizacao_ref="LAB-PROPRIO",
+        autorizante="Daniel Medeiros", escopo=["192.168.1.5"],
+        aprovador="Daniel Medeiros", executar=True)
+    agent = Orchestrator()
+    r = executar_rodada(agent, plano, RegistroRodadas(tmp_path / "r.json"),
+                        runner_web=_runner_erro(TimeoutError("timed out")))
+    assert len(r["findings"]) == 3
+    assert all("INDISPONÍVEL" in f.title for f in r["findings"])
+    assert r["rodada"]["auditoria"]["cadeia_integra"] is True
+    assert agent.audit.verify() is True
