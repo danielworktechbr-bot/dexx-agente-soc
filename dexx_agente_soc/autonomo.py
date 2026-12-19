@@ -39,6 +39,7 @@ class PlanoAutonomo:
     executar: bool = False              # dry-run por padrão
     seletor_dkim: str = "default"
     logs: list[str] = field(default_factory=list)   # arquivos/pastas locais
+    siem_edr: list[str] = field(default_factory=list)  # exports SIEM/EDR locais
     globalsoc_ao_vivo: bool = False     # consulta API local do operador
     globalsoc_url: str = ""             # vazio = DEXX_GLOBALSOC_URL/padrão
 
@@ -70,6 +71,8 @@ class PlanoAutonomo:
             erros.append(f"dia_semana deve ser um de {sorted(_DIAS)}")
         if any(not str(x).strip() for x in self.logs):
             erros.append("caminho de log vazio no plano")
+        if any(not str(x).strip() for x in self.siem_edr):
+            erros.append("caminho de export SIEM/EDR vazio no plano")
         if self.globalsoc_url and not re.match(
                 r"https?://[^/@\s]+", self.globalsoc_url):
             erros.append("globalsoc_url deve ser http(s)://host[:porta] "
@@ -92,6 +95,8 @@ class PlanoAutonomo:
             argv.append("--executar")
         if self.logs:
             argv += ["--logs", ",".join(self.logs)]
+        if self.siem_edr:
+            argv += ["--siem-edr", ",".join(self.siem_edr)]
         if self.globalsoc_ao_vivo:
             argv.append("--globalsoc-ao-vivo")
         if self.globalsoc_url:

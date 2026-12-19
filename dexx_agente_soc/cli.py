@@ -18,6 +18,7 @@ from .tools import Finding
 from .globalsoc import (GlobalSocBlocked, findings_globalsoc,
                        findings_globalsoc_ao_vivo)
 from .logs import LogsBlocked, findings_logs, monitorar_logs_tempo_real
+from .siem_edr import SiemEdrBlocked, findings_siem_edr
 from .painel import painel_de_relatorio, salvar_painel
 from .webhook import WebhookBlocked, enviar_alerta_webhook
 from .coleta import ColetaBlocked, PlanoColeta, executar_coleta
@@ -119,6 +120,11 @@ def main(argv=None) -> int:
                     help="logs locais p/ varrer junto (arquivos/pastas "
                          "separados por vírgula: auth.log, syslog, "
                          "journal exportado, Windows texto)")
+    au.add_argument("--siem-edr", metavar="CAMINHOS",
+                    help="exports SIEM/EDR locais p/ ingerir junto "
+                         "(arquivos/pastas separados por vírgula: "
+                         "JSON/JSONL, Wazuh, CEF, syslog, Defender/"
+                         "Sysmon texto)")
     au.add_argument("--relatorio", metavar="ARQUIVO",
                     help="salva o relatório da rodada neste arquivo")
     au.add_argument("--assinar", action="store_true",
@@ -160,6 +166,20 @@ def main(argv=None) -> int:
                     help="alerta no celular via webhook da env "
                          "DEXX_ALERTA_WEBHOOK_URL (token só por env)")
     lg.add_argument("--painel", metavar="ARQUIVO.html",
+                    help="gera painel visual local HTML dos achados")
+    se = sub.add_parser("siem-edr", help="ingestão de alertas SIEM/EDR exportados (JSON/JSONL, Wazuh, CEF, syslog, Defender/Sysmon texto): malware/ransomware, LSASS, persistência, PowerShell codificado, LOLBin, novo admin, EDR adulterado")
+    se.add_argument("caminhos", nargs="+",
+                    help="arquivo(s)/pasta(s) de export acessível(is) onde o agente roda")
+    se.add_argument("--autorizacao-ref", required=True,
+                    help="referência da autorização do dono dos alertas")
+    se.add_argument("--aprovar", metavar="NOME", required=True)
+    se.add_argument("--limite-repetidos", type=int, default=5,
+                    help="alertas no mesmo host/usuário p/ alertar "
+                         "repetição (padrão 5)")
+    se.add_argument("--webhook", action="store_true",
+                    help="alerta no celular via webhook da env "
+                         "DEXX_ALERTA_WEBHOOK_URL (token só por env)")
+    se.add_argument("--painel", metavar="ARQUIVO.html",
                     help="gera painel visual local HTML dos achados")
     gv = sub.add_parser("globalsoc-ao-vivo", help="consulta a API local do GlobalSOC rodando e prioriza CVE (offline declara indisponível)")
     gv.add_argument("--url", default="",
@@ -345,6 +365,40 @@ def main(argv=None) -> int:
                 print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
             print(f"Painel local gerado: {args.painel}")
         return 0
+    if args.cmd == "siem-edr":
+        webhook_fn = None
+        if args.webhook:
+            try:
+                enviar_alerta_webhook(Finding("siem_edr", "validação", 0))
+            except WebhookBlocked as e:
+                print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
+            webhook_fn = enviar_alerta_webhook
+        try:
+            findings = findings_siem_edr(
+                agent, args.caminhos,
+                autorizacao_ref=args.autorizacao_ref,
+                aprovador=args.aprovar,
+                limite_repetidos=args.limite_repetidos)
+        except SiemEdrBlocked as e:
+            print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
+        print(agent.report(findings))
+        if webhook_fn:
+            for f in findings[1:]:
+                r = webhook_fn(f)
+                if not r.get("ignorado"):
+                    agent.audit.append("siem_edr_webhook", {
+                        "titulo": f.title, "risco": f.risk,
+                        **{k: r.get(k) for k in
+                           ("enviado", "status", "erro", "destino_host")}})
+                    print("📲 Webhook entregue." if r.get("enviado")
+                          else f"⚠️ Webhook NÃO entregou: {r.get('erro')}")
+        if args.painel:
+            try:
+                salvar_painel(findings, args.painel)
+            except (OSError, ValueError) as e:
+                print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
+            print(f"Painel local gerado: {args.painel}")
+        return 0
     if args.cmd == "globalsoc-ao-vivo":
         try:
             findings = findings_globalsoc_ao_vivo(
@@ -367,6 +421,8 @@ def main(argv=None) -> int:
             executar=args.executar, seletor_dkim=args.seletor_dkim,
             logs=[x.strip() for x in (args.logs or "").split(",")
                   if x.strip()],
+            siem_edr=[x.strip() for x in (args.siem_edr or "").split(",")
+                      if x.strip()],
             globalsoc_ao_vivo=args.globalsoc_ao_vivo,
             globalsoc_url=args.globalsoc_url)
         memoria = MemoriaCliente(args.diretorio, args.cliente)
@@ -394,6 +450,11 @@ def main(argv=None) -> int:
             if plano.logs:
                 extras += findings_logs(
                     agent, plano.logs,
+                    autorizacao_ref=plano.autorizacao_ref,
+                    aprovador=plano.aprovador)
+            if plano.siem_edr:
+                extras += findings_siem_edr(
+                    agent, plano.siem_edr,
                     autorizacao_ref=plano.autorizacao_ref,
                     aprovador=plano.aprovador)
             if plano.globalsoc_ao_vivo:
@@ -446,7 +507,7 @@ def main(argv=None) -> int:
                     print(f"Erro de voz: {voz['erro']}", file=sys.stderr)
             return 0
         except (AutonomoBlocked, OffSecBlocked, GlobalSocBlocked,
-                LogsBlocked) as e:
+                LogsBlocked, SiemEdrBlocked) as e:
             print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
     findings = []
     if args.cmd == "demo":
