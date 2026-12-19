@@ -17,9 +17,21 @@ Limites honestos: só enxerga log onde o agente roda ou arquivo que o
 operador entregar; não coleta de outra máquina sozinho, não lê .evtx
 binário (exporte em texto), e ausência de alerta NÃO prova ausência
 de ataque (log pode ter sido apagado/rotacionado antes).
+
+Tempo real (`logs --tempo-real`): tail -f próprio em stdlib (polling),
+começando do fim do arquivo (ou do início com --desde-inicio), com
+rotação (inode novo: lê o resto do arquivo antigo e segue o novo),
+truncamento (tamanho menor que o offset: relê do zero), arquivo que
+some e reaparece, linha parcial em buffer até o \\n chegar e Ctrl+C
+limpo. Alerta sai na hora, em pt-BR com severidade, reusando as
+mesmas detecções da varredura; alerta já emitido não duplica — só
+volta se o risco subir (ex.: força bruta escalando). Auditoria
+hash-chain de início/alertas/rotação/fim, sem gravar o conteúdo do
+log. Só arquivo regular (sem pasta/.gz no tempo real) e só onde o
+agente roda: não é coleta remota nem SIEM.
 """
 from __future__ import annotations
-import gzip, hashlib, re
+import gzip, hashlib, os, re, time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -29,6 +41,8 @@ from .nmap_parser import _SENSIVEIS
 MAX_ARQUIVOS = 20
 MAX_LINHAS_POR_ARQUIVO = 200_000
 MAX_BYTES_POR_ARQUIVO = 32 * 1024 * 1024
+MAX_EVENTOS_TEMPO_REAL = 10_000   # janela de memória do monitor
+MAX_BYTES_POR_CICLO = 8 * 1024 * 1024
 _EXT_LOG = {".log", ".txt", ".gz", ""}
 
 
@@ -486,3 +500,341 @@ def findings_logs(agent, caminhos, autorizacao_ref: str = "",
         ["Tratar alertas ALTO/CRÍTICO primeiro; repetir na rodada "
          "autônoma para antes/depois."])
     return [resumo] + achados
+
+
+# --- monitoramento em tempo real (tail -f próprio, stdlib) ---------------
+_ICONES_SEVERIDADE = {"CRÍTICO": "🔴", "ALTO": "🟠",
+                      "ATENÇÃO": "🟡", "INFO": "🔵"}
+
+
+def _chave_alerta(finding: Finding) -> str:
+    """Identidade estável do alerta p/ não duplicar no tempo real.
+
+    Título sem severidade e sem contadores que crescem a cada linha
+    nova (ex.: 'Sudo por daniel (3x)', 'Erros TLS (7)'), mais os
+    campos-chave da evidência. O mesmo padrão repetido mantém a
+    chave; só reemite se o risco subir acima do já emitido.
+    """
+    titulo = re.sub(r"^\[[^\]]+\]\s*", "", finding.title)
+    titulo = re.sub(r"\(\d+x?\)", "", titulo)
+    titulo = re.sub(r"\s+", " ", titulo).strip().lower()
+    ev = finding.evidence or {}
+    partes = [titulo]
+    for campo in ("servico", "ip", "usuario", "porta", "comando"):
+        if ev.get(campo) not in (None, ""):
+            partes.append(f"{campo}={ev[campo]}")
+    if ev.get("servicos"):
+        partes.append("servicos=" + ",".join(sorted(ev["servicos"])))
+    return "|".join(partes)
+
+
+def _formatar_alerta_tempo_real(finding: Finding, escalada: bool = False,
+                                agora: datetime | None = None) -> list[str]:
+    sev = (finding.evidence or {}).get("severidade") or \
+        _severidade(finding.risk)
+    titulo = re.sub(r"^\[[^\]]+\]\s*", "", finding.title)
+    hora = (agora or datetime.now()).strftime("%H:%M:%S")
+    linhas = [f"[{hora}] {_ICONES_SEVERIDADE.get(sev, '⚪')} "
+              f"ALERTA {sev} (risco {finding.risk}/100)"
+              + (" — risco subiu" if escalada else "") + f": {titulo}"]
+    if finding.reasons:
+        linhas.append(f"  {finding.reasons[0]}")
+    if finding.next_steps:
+        linhas.append(f"  Ação: {finding.next_steps[0]}")
+    return linhas
+
+
+class _FonteTempoReal:
+    """Um arquivo vigiado: handle aberto, offset, inode e buffers."""
+
+    def __init__(self, caminho: Path, desde_inicio: bool):
+        self.caminho = caminho
+        self.handle = open(caminho, "rb")
+        st = os.fstat(self.handle.fileno())
+        self.inode = st.st_ino
+        self.tamanho_inicial = st.st_size
+        self.offset = 0 if desde_inicio else st.st_size
+        self.buffer_bytes = b""
+        self.pendentes: list[str] = []   # bloco journal/Windows aberto
+        self.ausente = False
+
+    def fechar(self):
+        try:
+            self.handle.close()
+        except OSError:
+            pass
+
+
+def _linhas_completas(fonte: _FonteTempoReal, dados: bytes,
+                      final: bool = False) -> list[str]:
+    """Bytes novos -> linhas; rabo sem \\n fica em buffer (linha parcial
+    de quem está escrevendo não vira evento pela metade)."""
+    fonte.buffer_bytes += dados
+    if final:
+        bruto, fonte.buffer_bytes = fonte.buffer_bytes, b""
+        return bruto.decode("utf-8", errors="replace").splitlines()
+    partes = fonte.buffer_bytes.split(b"\n")
+    fonte.buffer_bytes = partes.pop()   # parcial (ou vazio)
+    return [p.decode("utf-8", errors="replace").rstrip("\r")
+            for p in partes]
+
+
+def _eventos_novos(fonte: _FonteTempoReal, linhas: list[str],
+                   final: bool = False) -> list[dict]:
+    """Normaliza sem quebrar bloco journal/Windows cortado entre ciclos:
+    bloco ainda aberto fica pendente até fechar (ou até o fim)."""
+    fonte.pendentes += linhas
+    if not final and fonte.pendentes:
+        segurar = len(fonte.pendentes)
+        # Windows: último bloco Event ID ainda pode receber campos.
+        for i in range(len(fonte.pendentes) - 1, -1, -1):
+            if re.search(r"Event ID:\s*\d+", fonte.pendentes[i]):
+                inicio_bloco = i
+                for j in range(i - 1, max(-1, i - 4), -1):
+                    if re.match(r"Event\[\d+\]:", fonte.pendentes[j]):
+                        inicio_bloco = j
+                        break
+                segurar = min(segurar, inicio_bloco)
+                break
+        # Journal export: pares CHAVE=valor após a última linha vazia.
+        ultimo_vazio = max((i for i, l in enumerate(fonte.pendentes)
+                            if not l.strip()), default=-1)
+        for i in range(ultimo_vazio + 1, len(fonte.pendentes)):
+            if re.match(r"(MESSAGE|__REALTIME_TIMESTAMP|_SYSTEMD_UNIT|"
+                        r"_HOSTNAME|PRIORITY)=", fonte.pendentes[i]):
+                segurar = min(segurar, i)
+                break
+        prontas, fonte.pendentes = (fonte.pendentes[:segurar],
+                                    fonte.pendentes[segurar:])
+    else:
+        prontas, fonte.pendentes = fonte.pendentes, []
+    if not prontas:
+        return []
+    return _normalizar(prontas, str(fonte.caminho))
+
+
+def monitorar_logs_tempo_real(agent, caminhos, autorizacao_ref: str = "",
+                              aprovador: str = "",
+                              limite_falhas: int = 5,
+                              janela_minutos: int = 10,
+                              intervalo: float = 0.5,
+                              duracao: float | None = None,
+                              desde_inicio: bool = False,
+                              emitir=None, falar_fn=None,
+                              sleep_fn=time.sleep,
+                              max_ciclos: int | None = None) -> dict:
+    """Vigia arquivo(s) de log e alerta na hora quando padrão novo surge.
+
+    Começa do fim do arquivo (alertas antigos não repetem), salvo
+    `desde_inicio`. Polling stdlib com rotação/truncamento/ausência
+    tratados e Ctrl+C limpo (retorna resumo, não estoura). Detecções
+    são as mesmas de `analisar_eventos`; alerta já emitido só volta
+    se o risco subir. `falar_fn(texto)` opcional fala ALTO/CRÍTICO.
+    Auditoria: início, cada alerta, rotação/truncamento e fim —
+    título/risco/fonte, nunca o conteúdo do log.
+    """
+    if not (0 < intervalo <= 60):
+        raise LogsBlocked("intervalo de polling deve estar entre "
+                          "0 e 60 segundos")
+    if duracao is not None and duracao <= 0:
+        raise LogsBlocked("duração deve ser positiva (segundos)")
+    if limite_falhas < 1 or janela_minutos < 1:
+        raise LogsBlocked("limite de falhas/janela devem ser positivos")
+    emitir = emitir or (lambda linha: print(linha, flush=True))
+    fontes: list[_FonteTempoReal] = []
+    try:
+        for bruto in caminhos:
+            p = Path(bruto).expanduser()
+            if not p.exists():
+                raise LogsBlocked(f"log não encontrado: {p}")
+            if p.is_dir():
+                raise LogsBlocked(
+                    f"tempo real vigia arquivo, não pasta: {p} "
+                    "(aponte o auth.log/syslog direto)")
+            if p.suffix.lower() == ".gz":
+                raise LogsBlocked(
+                    f"tempo real não segue .gz rotacionado: {p} "
+                    "(vigie o arquivo ativo, ex.: /var/log/auth.log)")
+            try:
+                fontes.append(_FonteTempoReal(p, desde_inicio))
+            except OSError as e:
+                raise LogsBlocked(f"não abri o log {p}: {e} "
+                                  "(auth.log pode pedir sudo p/ leitura)")
+    except LogsBlocked:
+        for f in fontes:
+            f.fechar()
+        raise
+    if not fontes:
+        raise LogsBlocked("nenhum arquivo de log apontado")
+
+    agent.audit.append("logs_tempo_real_inicio", {
+        "fontes": [{"arquivo": str(f.caminho),
+                    "tamanho_inicial": f.tamanho_inicial,
+                    "offset_inicial": f.offset} for f in fontes],
+        "desde_inicio": desde_inicio, "intervalo": intervalo,
+        "limite_falhas": limite_falhas, "janela_minutos": janela_minutos,
+        "autorizacao_ref": autorizacao_ref, "aprovador": aprovador,
+        "voz": bool(falar_fn)})
+    emitir("Monitorando logs em tempo real: "
+           + ", ".join(str(f.caminho) for f in fontes)
+           + (" (desde o início do arquivo)" if desde_inicio else
+              " (do fim do arquivo — só linha nova alerta)")
+           + ". Ctrl+C para parar.")
+
+    eventos: list[dict] = []
+    emitidos: dict[str, int] = {}       # chave -> maior risco já emitido
+    ordem_global = 0
+    linhas_lidas = alertas_emitidos = risco_max = 0
+    motivo_fim = "duracao" if duracao else "max_ciclos"
+    inicio = time.monotonic()
+
+    def processar(novos: list[dict]):
+        nonlocal ordem_global, alertas_emitidos, risco_max
+        if not novos:
+            return
+        for e in novos:
+            e["ordem"] = ordem_global
+            ordem_global += 1
+        eventos.extend(novos)
+        if len(eventos) > MAX_EVENTOS_TEMPO_REAL:
+            del eventos[:-MAX_EVENTOS_TEMPO_REAL]
+        for achado in analisar_eventos(eventos, limite_falhas,
+                                       janela_minutos):
+            chave = _chave_alerta(achado)
+            anterior = emitidos.get(chave)
+            if anterior is not None and achado.risk <= anterior:
+                continue    # já emitido, sem escalada: não duplica
+            emitidos[chave] = achado.risk
+            alertas_emitidos += 1
+            risco_max = max(risco_max, achado.risk)
+            for linha in _formatar_alerta_tempo_real(
+                    achado, escalada=anterior is not None):
+                emitir(linha)
+            ev = achado.evidence or {}
+            agent.audit.append("logs_tempo_real_alerta", {
+                "titulo": achado.title, "risco": achado.risk,
+                "severidade": ev.get("severidade"),
+                "fonte": ev.get("fonte"),
+                "chave_sha256": hashlib.sha256(
+                    chave.encode()).hexdigest(),
+                "escalada": anterior is not None})
+            if falar_fn and achado.risk >= 70:
+                titulo = re.sub(r"^\[[^\]]+\]\s*", "", achado.title)
+                try:
+                    falar_fn(f"Alerta {ev.get('severidade', '')}. "
+                             f"{titulo}. Risco {achado.risk} de 100.")
+                except Exception:
+                    pass    # voz é opcional; alerta em texto já saiu
+
+    def ler_fonte(fonte: _FonteTempoReal, final: bool = False):
+        nonlocal linhas_lidas
+        try:
+            st = fonte.caminho.stat()
+        except OSError:
+            st = None
+        if st is None:
+            if not fonte.ausente:
+                fonte.ausente = True
+                emitir(f"Arquivo sumiu (rotação?): {fonte.caminho} — "
+                       "aguardando reaparecer…")
+                agent.audit.append("logs_tempo_real_rotacao", {
+                    "arquivo": str(fonte.caminho), "motivo": "ausente"})
+            return
+        if fonte.ausente:
+            fonte.ausente = False
+            fonte.fechar()
+            try:
+                fonte.handle = open(fonte.caminho, "rb")
+            except OSError:
+                fonte.ausente = True
+                return
+            fonte.inode = os.fstat(fonte.handle.fileno()).st_ino
+            fonte.offset = 0
+            fonte.buffer_bytes = b""
+            emitir(f"Arquivo reapareceu, seguindo do início: "
+                   f"{fonte.caminho}")
+            agent.audit.append("logs_tempo_real_rotacao", {
+                "arquivo": str(fonte.caminho), "motivo": "reapareceu"})
+        elif st.st_ino != fonte.inode:
+            # Rotação: drena o resto do arquivo antigo antes de trocar.
+            try:
+                fonte.handle.seek(fonte.offset)
+                resto = fonte.handle.read(MAX_BYTES_POR_CICLO)
+            except OSError:
+                resto = b""
+            if resto:
+                linhas = _linhas_completas(fonte, resto, final=True)
+                linhas_lidas += len(linhas)
+                processar(_eventos_novos(fonte, linhas, final=True))
+            fonte.fechar()
+            try:
+                fonte.handle = open(fonte.caminho, "rb")
+            except OSError:
+                fonte.ausente = True
+                return
+            fonte.inode = os.fstat(fonte.handle.fileno()).st_ino
+            fonte.offset = 0
+            fonte.buffer_bytes = b""
+            fonte.pendentes = []
+            emitir(f"Rotação detectada, seguindo o arquivo novo: "
+                   f"{fonte.caminho}")
+            agent.audit.append("logs_tempo_real_rotacao", {
+                "arquivo": str(fonte.caminho), "motivo": "rotacao"})
+        elif st.st_size < fonte.offset:
+            fonte.offset = 0
+            fonte.buffer_bytes = b""
+            emitir(f"Truncamento detectado, relendo do início: "
+                   f"{fonte.caminho}")
+            agent.audit.append("logs_tempo_real_rotacao", {
+                "arquivo": str(fonte.caminho), "motivo": "truncamento"})
+        try:
+            fonte.handle.seek(fonte.offset)
+            dados = fonte.handle.read(MAX_BYTES_POR_CICLO)
+            fonte.offset = fonte.handle.tell()
+        except OSError:
+            return
+        if dados or final:
+            linhas = _linhas_completas(fonte, dados, final=final)
+            linhas_lidas += len(linhas)
+            processar(_eventos_novos(fonte, linhas, final=final))
+
+    ciclos = 0
+    try:
+        while True:
+            for fonte in fontes:
+                ler_fonte(fonte)
+            ciclos += 1
+            if max_ciclos is not None and ciclos >= max_ciclos:
+                motivo_fim = "max_ciclos"
+                break
+            if duracao is not None and \
+                    time.monotonic() - inicio >= duracao:
+                motivo_fim = "duracao"
+                break
+            sleep_fn(intervalo)
+    except KeyboardInterrupt:
+        motivo_fim = "ctrl_c"
+    finally:
+        # Última leitura: linha parcial/bloco aberto não se perde.
+        for fonte in fontes:
+            try:
+                ler_fonte(fonte, final=True)
+            except Exception:
+                pass
+            fonte.fechar()
+    duracao_real = round(time.monotonic() - inicio, 3)
+    agent.audit.append("logs_tempo_real_fim", {
+        "motivo": motivo_fim, "linhas_lidas": linhas_lidas,
+        "eventos": ordem_global, "alertas_emitidos": alertas_emitidos,
+        "risco_max": risco_max, "duracao_seg": duracao_real,
+        "autorizacao_ref": autorizacao_ref, "aprovador": aprovador})
+    rotulo = {"ctrl_c": "Ctrl+C", "duracao": "duração cumprida",
+              "max_ciclos": "ciclos cumpridos"}.get(motivo_fim, motivo_fim)
+    emitir(f"Monitoramento encerrado ({rotulo}): {linhas_lidas} "
+           f"linha(s) lida(s), {alertas_emitidos} alerta(s) emitido(s), "
+           f"risco máximo {risco_max}/100. Auditoria hash-chain "
+           f"{'íntegra' if agent.audit.verify() else 'QUEBRADA'}.")
+    return {"motivo_fim": motivo_fim, "linhas_lidas": linhas_lidas,
+            "eventos": ordem_global, "alertas_emitidos": alertas_emitidos,
+            "risco_max": risco_max, "duracao_seg": duracao_real,
+            "auditoria_integra": agent.audit.verify()}

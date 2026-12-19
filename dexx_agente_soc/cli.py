@@ -17,7 +17,7 @@ from .nmap_parser import (parse_nmap, avaliar_portas,
 from .tools import Finding
 from .globalsoc import (GlobalSocBlocked, findings_globalsoc,
                        findings_globalsoc_ao_vivo)
-from .logs import LogsBlocked, findings_logs
+from .logs import LogsBlocked, findings_logs, monitorar_logs_tempo_real
 from .assinatura import (assinar_relatorio, carregar_ou_criar_chave,
                          verificar_relatorio)
 from pathlib import Path
@@ -132,6 +132,19 @@ def main(argv=None) -> int:
     lg.add_argument("--limite-falhas", type=int, default=5,
                     help="falhas na janela p/ alertar força bruta (padrão 5)")
     lg.add_argument("--janela-minutos", type=int, default=10)
+    lg.add_argument("--tempo-real", action="store_true",
+                    help="vigia o arquivo (tail -f próprio) e alerta na "
+                         "hora quando padrão novo aparece; Ctrl+C para")
+    lg.add_argument("--desde-inicio", action="store_true",
+                    help="tempo real desde o início do arquivo (padrão: "
+                         "do fim, só linha nova alerta)")
+    lg.add_argument("--intervalo", type=float, default=0.5,
+                    help="segundos entre leituras no tempo real (padrão 0.5)")
+    lg.add_argument("--duracao", type=float,
+                    help="para sozinho após N segundos (demo/teste)")
+    lg.add_argument("--falar", action="store_true",
+                    help="fala alerta ALTO/CRÍTICO com a voz local "
+                         "(espeak-ng/SAPI; sem motor, segue em texto)")
     gv = sub.add_parser("globalsoc-ao-vivo", help="consulta a API local do GlobalSOC rodando e prioriza CVE (offline declara indisponível)")
     gv.add_argument("--url", default="",
                     help="padrão DEXX_GLOBALSOC_URL ou http://127.0.0.1:8000")
@@ -211,6 +224,22 @@ def main(argv=None) -> int:
         print(agent.report([finding]))
         return 0
     if args.cmd == "logs":
+        if args.tempo_real:
+            try:
+                monitorar_logs_tempo_real(
+                    agent, args.caminhos,
+                    autorizacao_ref=args.autorizacao_ref,
+                    aprovador=args.aprovar,
+                    limite_falhas=args.limite_falhas,
+                    janela_minutos=args.janela_minutos,
+                    intervalo=args.intervalo, duracao=args.duracao,
+                    desde_inicio=args.desde_inicio,
+                    falar_fn=falar if args.falar else None)
+            except LogsBlocked as e:
+                print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
+            except KeyboardInterrupt:
+                print("\nMonitoramento interrompido (Ctrl+C).")
+            return 0
         try:
             findings = findings_logs(
                 agent, args.caminhos,
