@@ -64,9 +64,33 @@
   falado opcional de alerta ALTO/CRÍTICO (voz local). Auditoria
   hash-chain de início/alertas/rotação/fim sem gravar o conteúdo do
   log. Só arquivo regular local (sem pasta/.gz, sem coleta remota).
-- 102 testes (13 da especialista + 10 do parser/alertas + 10 de
-  logs/GlobalSOC ao vivo + 10 do tempo real). Etapa tempo real ainda
-  não publicada.
+- Acesso web/serviço em tempo real (`acesso_web.py`, integrado ao
+  `logs`): parser access.log common/combined e error.log de
+  Apache/Nginx; no `--tempo-real` cada acesso aparece na tela na
+  hora (IP, método, página, status; `--sem-acessos` esconde a
+  linha) e o agrupado alerta varredura de páginas sensíveis
+  (.env/.git/wp-login/phpmyadmin/admin…), 404 em massa, POST
+  suspeito (upload/executável/traversal), status 5xx e erro grave
+  no error.log. Segredo em query mascarado; só lê log apontado.
+  Exemplos sintéticos `examples/access-exemplo.log` e
+  `examples/error-exemplo.log`.
+- Painel visual local (`painel.py`, `--painel` em logs/autonomo/
+  coletar-logs + comando `painel relatorio.md`): HTML único
+  autocontido dos achados/relatório, sem servidor nem recurso
+  externo, conteúdo escapado, arquivo 0600.
+- Alerta no celular via webhook (`webhook.py`, `--webhook` em
+  logs/autonomo): POST JSON genérico (text/content + estruturado),
+  URL/token só por env (DEXX_ALERTA_WEBHOOK_URL/_TOKEN/_MIN_RISCO),
+  HTTPS fora de localhost, auditoria só com host, falha declarada.
+- Coleta autorizada de log de outra máquina (`coleta.py`, comando
+  `coletar-logs`): SCP governado (autorização/autorizante/escopo
+  exato/aprovação, dry-run padrão, argv fixo shell=False, chave SSH
+  BatchMode, host key estrita, bloqueio de injeção/`..`/fora do
+  escopo), auditoria com SHA-256 do coletado; `--analisar` varre o
+  arquivo. Alternativa arquivo entregue documentada.
+- 117 testes (102 anteriores + 15 de acesso web/painel/webhook/
+  coleta). Etapas tempo real e acesso/painel/webhook/coleta ainda
+  não publicadas.
 
 ## 0.3.1 — 2026-12-18
 - Perfis web defensivos governados (`web`): TLS (validade/protocolo do

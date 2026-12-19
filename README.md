@@ -26,8 +26,11 @@ memória mínima e auditoria hash-chain de tudo que foi feito.
 7. **Logs + GlobalSOC ao vivo** — varredura de logs locais com alertas
    (força bruta SSH/RDP, sucesso após falhas, usuário novo, sudo,
    serviço/porta, erro TLS), **monitoramento de logs em tempo real**
-   (`logs --tempo-real`, alerta na hora) e consulta à API local do
-   GlobalSOC rodando, priorizando CVE no relatório (0.5.0).
+   (`logs --tempo-real`, alerta na hora), consulta à API local do
+   GlobalSOC rodando, **acesso web em tempo real** (access/error.log
+   Apache/Nginx, cada acesso na tela), **painel visual local HTML**,
+   **alerta no celular via webhook** e **coleta autorizada de log de
+   outra máquina via SCP/arquivo** (0.5.0).
 
 ## O que ele faz (SOC defensivo)
 
@@ -160,6 +163,30 @@ python3 -m dexx_agente_soc logs examples/auth-exemplo.log \
 # --falar fala ALTO/CRÍTICO; --desde-inicio inclui o que já está lá):
 python3 -m dexx_agente_soc logs /var/log/auth.log --tempo-real --falar \
   --autorizacao-ref "LAB-PROPRIO" --aprovar "Daniel Medeiros"
+# ACESSO WEB em tempo real: cada acesso aparece na tela na hora
+# (IP, método, página, status) + alerta de varredura/404/POST/5xx:
+python3 -m dexx_agente_soc logs /var/log/nginx/access.log /var/log/nginx/error.log \
+  --tempo-real --autorizacao-ref "LAB-PROPRIO" --aprovar "Daniel Medeiros"
+# Demo segura com exemplos sintéticos + painel visual local HTML:
+python3 -m dexx_agente_soc logs examples/access-exemplo.log examples/error-exemplo.log \
+  --autorizacao-ref "LAB-PROPRIO" --aprovar "Daniel Medeiros" --painel painel.html
+# Painel a partir de um relatório já gerado (sem servidor externo):
+python3 -m dexx_agente_soc painel relatorio.md --saida painel.html
+# Alerta no celular: URL/token SÓ por ambiente, nunca em argumento:
+#   export DEXX_ALERTA_WEBHOOK_URL="https://seu-webhook"   # Slack/Discord/ntfy/Make
+#   export DEXX_ALERTA_WEBHOOK_TOKEN="..."                 # opcional
+python3 -m dexx_agente_soc logs /var/log/nginx/access.log --tempo-real --webhook \
+  --autorizacao-ref "LAB-PROPRIO" --aprovar "Daniel Medeiros"
+# Coleta autorizada de log de OUTRA máquina via SCP (dry-run padrão;
+# --executar usa sua chave SSH, senha nunca é pedida/guardada):
+python3 -m dexx_agente_soc coletar-logs --host servidor.exemplo \
+  --usuario daniel --caminho-remoto /var/log/nginx/access.log \
+  --destino coletado-access.log --escopo servidor.exemplo \
+  --autorizacao-ref "LAB-PROPRIO" --autorizante "Daniel Medeiros" \
+  --aprovar "Daniel Medeiros"
+#   ... com --executar --analisar coleta e já varre o arquivo.
+# Sem rede: o operador exporta/entrega o arquivo e é só rodar
+# `logs arquivo-entregue.log ...` com a mesma autorização/aprovação.
 # GlobalSOC ao vivo avulso (precisa estar rodando; offline declara):
 python3 -m dexx_agente_soc globalsoc-ao-vivo
 # Memória/histórico do cliente e verificação da assinatura:
@@ -203,8 +230,8 @@ python3 -m dexx_agente_soc voz --audio comando.wav \
   **login com sucesso após falhas**, **usuário novo**, **sudo**
   (uso, shell root, fora do sudoers), **serviço/porta escutando** e
   **erro TLS/certificado**. Na rodada autônoma entra no antes/depois.
-  Limite honesto: só log onde o agente roda ou arquivo entregue pelo
-  operador; não coleta de outra máquina sozinho, não lê `.evtx`
+  Limite honesto: só log onde o agente roda ou arquivo entregue/
+  coletado com autorização (ver coleta SCP abaixo); não lê `.evtx`
   binário (exporte em texto) e ausência de alerta não prova ausência
   de ataque.
 - **Logs em tempo real (`logs --tempo-real`):** tail -f próprio em
@@ -220,8 +247,40 @@ python3 -m dexx_agente_soc voz --audio comando.wav \
   local; `--duracao N` para sozinho (demo/teste). Auditoria
   hash-chain de início/alertas/rotação/fim, sem gravar o conteúdo do
   log. Limites: só arquivo regular onde o agente roda (sem
-  pasta/`.gz` no tempo real, sem coleta remota) — é vigia local, não
-  SIEM; `auth.log` pode pedir sudo para leitura.
+  pasta/`.gz` no tempo real) — é vigia local, não SIEM; `auth.log`
+  pode pedir sudo para leitura.
+- **Acesso web/serviço (`access.log`/`error.log` Apache/Nginx):**
+  parser common/combined + error.log dos dois servidores. No tempo
+  real **cada acesso aparece na tela na hora** — `🌐 ACESSO IP MÉTODO
+  página -> status` (`--sem-acessos` esconde a linha, alertas ficam)
+  — e o agrupado alerta **varredura de páginas sensíveis** (`.env`,
+  `.git`, `wp-login`, `phpmyadmin`, `/admin`…), **404 em massa**,
+  **POST suspeito** (upload/executável/traversal, pior se retornou
+  sucesso), **status 5xx** repetido e **erro grave** no error.log.
+  Segredo em query é mascarado. Defensivo: só lê o log apontado,
+  não requisita nem testa página nenhuma.
+- **Painel visual local (`--painel painel.html` / comando `painel`):**
+  HTML único autocontido gerado dos achados ou do relatório
+  Markdown, sem servidor externo e sem recurso de rede (CSS inline,
+  tudo escapado — log é dado, nunca HTML). Abre com `file://`.
+- **Alerta no celular via webhook (`--webhook`):** POST JSON genérico
+  (`text` p/ Slack, `content` p/ Discord, alerta estruturado p/
+  ntfy/Make/servidor próprio) só para risco ≥ mínimo
+  (`DEXX_ALERTA_WEBHOOK_MIN_RISCO`, padrão 70). URL e token **só por
+  ambiente** (`DEXX_ALERTA_WEBHOOK_URL`/`_TOKEN`), nunca em
+  argumento/relatório/auditoria — a auditoria guarda só o host.
+  HTTPS obrigatório fora de localhost; falha de entrega é declarada
+  com o erro real, nunca finge que avisou.
+- **Coleta autorizada de outra máquina (`coletar-logs`):** SCP com a
+  mesma governança — autorização escrita, autorizante, **escopo
+  exato** (host fora do escopo bloqueia), aprovação registrada e
+  **dry-run por padrão** (mostra o comando exato, não conecta).
+  `--executar` usa argv fixo (`shell=False`), chave SSH do operador
+  em BatchMode (senha nunca pedida/guardada) e host key estrita;
+  host/usuário/caminho com metacaractere ou `..` bloqueia (testado).
+  Auditoria guarda SHA-256/tamanho do coletado, nunca o conteúdo;
+  `--analisar` já varre o arquivo. Alternativa sem rede: arquivo
+  exportado/entregue pelo operador + comando `logs`.
 - **GlobalSOC ao vivo (`globalsoc-ao-vivo` +
   `autonomo --globalsoc-ao-vivo`):** cliente HTTP stdlib para a API
   local do GlobalSOC **rodando** (`/api/health`, `/api/overview`,
@@ -281,7 +340,7 @@ Requer Python 3.10+. Nenhuma dependência externa, nenhuma chave de API.
 python3 -m pytest tests/ -q
 ```
 
-102 testes: heurísticas do Verificador, priorização KEV, bloqueio sem
+117 testes: heurísticas do Verificador, priorização KEV, bloqueio sem
 aprovação, aprovação registrada, prompt-injection neutralizada,
 integridade e adulteração da hash-chain, relatório com evidência; na
 frente OffSec, bloqueio sem autorização escrita/fora do escopo/fora da
@@ -298,7 +357,12 @@ tempo real, alerta imediato sem duplicar, escalada que reemite,
 linha parcial, rotação/truncamento/ausência, Ctrl+C limpo e voz só
 ALTO/CRÍTICO; no GlobalSOC ao vivo, priorização por score, campo
 ausente declarado, offline indisponível sem inventar e token fora
-da auditoria.
+da auditoria; no acesso web, parser Apache/Nginx, segredo mascarado,
+varredura sensível/404/POST/5xx e cada acesso na tela no tempo real;
+no painel, HTML escapado sem recurso externo e leitura do relatório;
+no webhook, env-only, mínimo de risco, HTTPS e falha declarada; na
+coleta SCP, dry-run sem conectar, bloqueio fora do escopo/injeção e
+hash do arquivo coletado.
 
 ## Segurança e LGPD
 
@@ -321,7 +385,9 @@ Estruturado para evoluir em versões semanais no mesmo repositório:
   opcional, relatório assinado por hash, parser estruturado de nmap
   com risco por porta, antes/depois visual, alertas de mudança,
   varredura de logs locais, monitoramento de logs em tempo real
-  (`logs --tempo-real`) e GlobalSOC ao vivo (API local).
+  (`logs --tempo-real`), GlobalSOC ao vivo (API local), acesso web
+  em tempo real, painel visual local, webhook de alerta e coleta
+  SCP autorizada.
 
 Nada do roadmap está entregue até sair em versão com testes.
 
