@@ -181,7 +181,14 @@ def main(argv=None) -> int:
         except (VozBlocked, OffSecBlocked) as e:
             print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
         findings.append(r["finding"])
-        print(f"Resumo falado [{r['voz']['metodo']}]: {r['resumo']}")
+        if r["voz"].get("falado"):
+            print(f"Resumo falado [{r['voz']['metodo']}]: {r['resumo']}")
+        else:
+            print(f"Resumo em texto [{r['voz']['metodo']}]: {r['resumo']}")
+            if r["voz"].get("erro"):
+                print(f"Erro de voz: {r['voz']['erro']}", file=sys.stderr)
+            if r["voz"].get("dica"):
+                print(r["voz"]["dica"], file=sys.stderr)
     print(agent.report(findings))
     return 0
 

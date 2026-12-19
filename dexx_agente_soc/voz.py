@@ -66,13 +66,37 @@ def falar(texto: str, runner=None, plataforma: str | None = None,
                 run(["powershell", "-NoProfile", "-Command", script], env=env)
                 return {"falado": True, "metodo": "sapi-windows", "texto": texto}
         else:
+            erros = []
             for motor in ("espeak-ng", "espeak"):
-                if which(motor):
-                    run([motor, "-v", "pt-br", "--stdin"],
-                        input=texto.encode())
-                    return {"falado": True, "metodo": motor, "texto": texto}
-    except Exception:
-        pass  # motor falhou: fallback texto, sem travar o agente
+                if not which(motor):
+                    continue
+                # pt-br nem sempre existe; tenta pt e a voz padrão.
+                # Só declara "falado" se o motor sair com código 0 —
+                # antes, falha de áudio virava sucesso silencioso.
+                for voz in ("pt-br", "pt", None):
+                    argv = [motor] + (["-v", voz] if voz else []) + ["--stdin"]
+                    r = run(argv, input=texto.encode(),
+                            capture_output=True)
+                    rc = getattr(r, "returncode", 0) or 0
+                    if rc == 0:
+                        return {"falado": True, "metodo": motor,
+                                "voz": voz or "padrão", "texto": texto}
+                    err = getattr(r, "stderr", b"") or b""
+                    if isinstance(err, bytes):
+                        err = err.decode(errors="replace")
+                    erros.append(f"{motor} -v {voz or 'padrão'}: "
+                                 f"código {rc} {err.strip()[:200]}".strip())
+            if erros:
+                return {"falado": False,
+                        "metodo": "texto (motor de voz falhou)",
+                        "erro": "; ".join(erros),
+                        "dica": "teste: espeak-ng -v pt \"teste\"; se der "
+                                "erro de áudio, cheque saída/volume "
+                                "(pactl info) — o resumo segue em texto",
+                        "texto": texto}
+    except Exception as e:
+        return {"falado": False, "metodo": "texto (motor de voz falhou)",
+                "erro": f"{type(e).__name__}: {e}", "texto": texto}
     return {"falado": False, "metodo": "texto (sem motor de voz local)",
             "texto": texto}
 
