@@ -1,6 +1,18 @@
 # Changelog — DEXX Agente SOC
 
 ## 0.5.0 — 2026-12-19
+- Catálogo governado de ferramentas Kali (`catalogo.py` + comando
+  `catalogo [--categoria X] [--json] [--sem-versao]`): categorias
+  descoberta, varredura, web, TLS, DNS, SMB/LDAP, wireless, logs,
+  SIEM/EDR, threat intel, OSINT, forense e relatorio; detecção por
+  `shutil.which` e versão por argv fixo seguro (`shell=False`,
+  timeout; Autopsy/Metasploit não são lançados). Status por
+  ferramenta: no agente / perfil governado futuro / somente lab
+  pessoal não vendável (sqlmap, hydra, john, hashcat, metasploit,
+  aircrack-ng). Forense com nota de cadeia de custódia (cópia
+  autorizada, hash antes/depois, original intacto). Limites:
+  inventário local apenas — não executa varredura/exploit/quebra de
+  senha, não libera perfil, versão ausente declarada.
 - Ingestão SIEM/EDR (`siem_edr.py` + comando `siem-edr` +
   `autonomo --siem-edr`): export local JSON/JSONL genérico, JSON
   estilo Wazuh, CEF, syslog e texto Windows Defender/Sysmon (.gz e

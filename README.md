@@ -34,6 +34,9 @@ memória mínima e auditoria hash-chain de tudo que foi feito.
 8. **Ingestão SIEM/EDR** — alertas exportados (JSON/JSONL, Wazuh, CEF,
    syslog, Defender/Sysmon texto) normalizados e triados com detecção
    explicável, governança igual à de `logs` (0.5.0).
+9. **Catálogo governado de ferramentas Kali** — inventário local por
+   categoria (descoberta a forense/relatorio), só presença no PATH +
+   versão por argv fixo seguro; nada executa contra alvo (0.5.0).
 
 ## O que ele faz (SOC defensivo)
 
@@ -194,6 +197,10 @@ python3 -m dexx_agente_soc coletar-logs --host servidor.exemplo \
 python3 -m dexx_agente_soc siem-edr examples/siem-edr-exemplo.jsonl \
   --autorizacao-ref "LAB-PROPRIO" --aprovar "Daniel Medeiros"
 #   na rodada autônoma: acrescente --siem-edr export-wazuh.jsonl,alertas.cef
+# Catálogo governado de ferramentas Kali (inventário; nada executa):
+python3 -m dexx_agente_soc catalogo
+python3 -m dexx_agente_soc catalogo --categoria forense
+python3 -m dexx_agente_soc catalogo --json
 # GlobalSOC ao vivo avulso (precisa estar rodando; offline declara):
 python3 -m dexx_agente_soc globalsoc-ao-vivo
 # Memória/histórico do cliente e verificação da assinatura:
@@ -319,6 +326,26 @@ python3 -m dexx_agente_soc voz --audio comando.wav \
 - **Microfone:** gravação/transcrição 100% locais e opcionais
   (sounddevice + Vosk com `DEXX_VOSK_MODELO` ou Whisper local); sem eles,
   fallback texto/ditado. Nenhuma API paga.
+
+## Catálogo governado de ferramentas Kali (0.5.0)
+
+`catalogo` lista, por categoria — descoberta, varredura, web, TLS,
+DNS, SMB/LDAP, wireless, logs, SIEM/EDR, threat intel, OSINT,
+forense, relatorio — o que está instalado nesta máquina
+(`shutil.which`) e a versão por **argv fixo seguro** de versão/ajuda
+(`shell=False`, timeout; GUI/framework pesado como Autopsy/Metasploit
+não é lançado nem para versão). Cada ferramenta tem status:
+**no agente** (nmap, logs, siem-edr, GlobalSOC/CVE, Hunt, painel/
+relatório), **perfil governado futuro** (só entra como perfil fixo
+com autorização escrita/escopo/janela/aprovação) ou **somente lab
+pessoal — não vendável** (sqlmap, hydra, john, hashcat, metasploit,
+aircrack-ng). Filtro `--categoria`, saída `--json`, `--sem-versao`.
+
+Limites honestos: é **inventário**, não execução — não varre, não
+explora, não quebra senha e não libera perfil novo; ferramenta
+instalada ≠ uso autorizado. Forense só sobre cópia/imagem
+autorizada, com hash antes/depois e **cadeia de custódia**; nunca
+alterar o original. Versão ausente/erro é declarada, nunca inventada.
 
 ## O que ele NÃO faz
 
