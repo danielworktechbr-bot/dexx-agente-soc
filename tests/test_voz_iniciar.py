@@ -66,6 +66,16 @@ def test_falar_espeak_ng_local():
     assert r["falado"] is True and r["metodo"] == "espeak-ng"
     assert chamadas[0][0][0] == "espeak-ng"
 
+def test_falar_espeak_falha_nao_finge_sucesso():
+    class R:
+        returncode = 1
+        stderr = b"ALSA: cannot open audio device"
+    r = falar("teste", plataforma="linux",
+              which=lambda m: "/usr/bin/" + m if m == "espeak-ng" else None,
+              runner=lambda argv, **kw: R())
+    assert r["falado"] is False and "falhou" in r["metodo"]
+    assert "ALSA" in r["erro"] and "pactl" in r["dica"]
+
 def test_falar_sapi_windows_sem_injecao():
     chamadas = []
     r = falar('"; rm -rf / #', plataforma="win32",
