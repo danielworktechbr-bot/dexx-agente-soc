@@ -1,6 +1,21 @@
 # Changelog — DEXX Agente SOC
 
 ## 0.5.0 — 2026-12-19
+- Ingestão SIEM/EDR (`siem_edr.py` + comando `siem-edr` +
+  `autonomo --siem-edr`): export local JSON/JSONL genérico, JSON
+  estilo Wazuh, CEF, syslog e texto Windows Defender/Sysmon (.gz e
+  pasta inclusos), normalização tempo/host/usuário/severidade/regra/
+  fonte com campo ausente declarado, detecção explicável pt-BR —
+  malware/ransomware (scan limpo não alerta), dump de credencial
+  LSASS/Mimikatz, persistência (run key/tarefa/serviço), PowerShell
+  codificado/oculto, LOLBin, novo admin, EDR adulterado/desligado,
+  severidade alta do export e repetição no mesmo host/usuário.
+  Governança igual a `logs` (autorização + aprovador obrigatórios),
+  segredo mascarado, tetos declarados, auditoria hash-chain com
+  SHA-256 das fontes, painel/webhook opcionais, exemplo sintético
+  rotulado em `examples/siem-edr-exemplo.jsonl`. Limites: ingestão
+  de export/arquivo do operador — não substitui o produto SIEM/EDR,
+  sem agente no endpoint, sem contenção automática.
 - Especialista autônoma governada (`autonomo`): agendamento diário/semanal
   gerando linha cron, units systemd e comando schtasks do Windows (não
   instala nada sozinho), modo `--agora` para teste, coleta governada

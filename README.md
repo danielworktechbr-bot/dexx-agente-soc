@@ -31,6 +31,9 @@ memória mínima e auditoria hash-chain de tudo que foi feito.
    Apache/Nginx, cada acesso na tela), **painel visual local HTML**,
    **alerta no celular via webhook** e **coleta autorizada de log de
    outra máquina via SCP/arquivo** (0.5.0).
+8. **Ingestão SIEM/EDR** — alertas exportados (JSON/JSONL, Wazuh, CEF,
+   syslog, Defender/Sysmon texto) normalizados e triados com detecção
+   explicável, governança igual à de `logs` (0.5.0).
 
 ## O que ele faz (SOC defensivo)
 
@@ -187,6 +190,10 @@ python3 -m dexx_agente_soc coletar-logs --host servidor.exemplo \
 #   ... com --executar --analisar coleta e já varre o arquivo.
 # Sem rede: o operador exporta/entrega o arquivo e é só rodar
 # `logs arquivo-entregue.log ...` com a mesma autorização/aprovação.
+# Ingestão SIEM/EDR: alertas EXPORTADOS (arquivo local; exemplo sintético):
+python3 -m dexx_agente_soc siem-edr examples/siem-edr-exemplo.jsonl \
+  --autorizacao-ref "LAB-PROPRIO" --aprovar "Daniel Medeiros"
+#   na rodada autônoma: acrescente --siem-edr export-wazuh.jsonl,alertas.cef
 # GlobalSOC ao vivo avulso (precisa estar rodando; offline declara):
 python3 -m dexx_agente_soc globalsoc-ao-vivo
 # Memória/histórico do cliente e verificação da assinatura:
@@ -281,6 +288,22 @@ python3 -m dexx_agente_soc voz --audio comando.wav \
   Auditoria guarda SHA-256/tamanho do coletado, nunca o conteúdo;
   `--analisar` já varre o arquivo. Alternativa sem rede: arquivo
   exportado/entregue pelo operador + comando `logs`.
+- **Ingestão SIEM/EDR (`siem-edr` + `autonomo --siem-edr`):** lê
+  export local JSON/JSONL genérico, JSON estilo **Wazuh**, **CEF**,
+  **syslog** e texto do **Windows Defender/Sysmon**, normaliza
+  tempo/host/usuário/severidade/regra/fonte (campo ausente é
+  **declarado**, nunca inventado) e detecta com risco explicável
+  pt-BR: **malware/ransomware**, **dump de credencial (LSASS/
+  Mimikatz)**, **persistência** (run key/tarefa agendada/serviço),
+  **PowerShell codificado**, **LOLBin**, **novo admin**, **EDR
+  adulterado/desligado**, severidade alta do export e **repetição**
+  no mesmo host/usuário. Segredo mascarado, tetos declarados,
+  auditoria hash-chain com SHA-256 das fontes; autorização +
+  aprovador obrigatórios, painel/webhook opcionais. Limite honesto:
+  é ingestão de export/arquivo entregue pelo operador — **não
+  substitui o produto SIEM/EDR**, não é agente no endpoint e não
+  contém máquina sozinho; ausência no export não prova ausência de
+  ataque.
 - **GlobalSOC ao vivo (`globalsoc-ao-vivo` +
   `autonomo --globalsoc-ao-vivo`):** cliente HTTP stdlib para a API
   local do GlobalSOC **rodando** (`/api/health`, `/api/overview`,
