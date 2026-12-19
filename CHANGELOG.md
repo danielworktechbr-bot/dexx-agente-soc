@@ -53,8 +53,20 @@
   CVE pelo score/banda do GlobalSOC ou CVSS+EPSS+KEV; campo ausente
   declarado. Offline/erro/timeout: finding INDISPONÍVEL com o erro
   real, nenhum dado inventado. Token nunca em argumento/auditoria.
-- 92 testes (13 da especialista + 10 do parser/alertas + 10 de
-  logs/GlobalSOC ao vivo). Não publicado ainda nesta etapa.
+- Monitoramento de logs em tempo real (`logs --tempo-real`): tail -f
+  próprio stdlib com polling (`--intervalo`, padrão 0,5s), começando
+  do fim do arquivo (`--desde-inicio` inclui o existente), alerta
+  imediato pt-BR com severidade reusando as detecções de `logs.py`,
+  sem duplicar alerta já emitido (só reemite se o risco subir —
+  escalada), rotação (drena o antigo, segue o novo), truncamento,
+  arquivo ausente/reaparecido, linha parcial em buffer, Ctrl+C
+  limpo com resumo, `--duracao` p/ demo/teste e `--falar` p/ resumo
+  falado opcional de alerta ALTO/CRÍTICO (voz local). Auditoria
+  hash-chain de início/alertas/rotação/fim sem gravar o conteúdo do
+  log. Só arquivo regular local (sem pasta/.gz, sem coleta remota).
+- 102 testes (13 da especialista + 10 do parser/alertas + 10 de
+  logs/GlobalSOC ao vivo + 10 do tempo real). Etapa tempo real ainda
+  não publicada.
 
 ## 0.3.1 — 2026-12-18
 - Perfis web defensivos governados (`web`): TLS (validade/protocolo do

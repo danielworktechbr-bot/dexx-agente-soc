@@ -25,8 +25,9 @@ memória mínima e auditoria hash-chain de tudo que foi feito.
    assinado por hash (0.5.0).
 7. **Logs + GlobalSOC ao vivo** — varredura de logs locais com alertas
    (força bruta SSH/RDP, sucesso após falhas, usuário novo, sudo,
-   serviço/porta, erro TLS) e consulta à API local do GlobalSOC
-   rodando, priorizando CVE no relatório (0.5.0, etapa logs/ao vivo).
+   serviço/porta, erro TLS), **monitoramento de logs em tempo real**
+   (`logs --tempo-real`, alerta na hora) e consulta à API local do
+   GlobalSOC rodando, priorizando CVE no relatório (0.5.0).
 
 ## O que ele faz (SOC defensivo)
 
@@ -155,6 +156,10 @@ python3 -m dexx_agente_soc logs /var/log/auth.log \
   --autorizacao-ref "LAB-PROPRIO" --aprovar "Daniel Medeiros"
 python3 -m dexx_agente_soc logs examples/auth-exemplo.log \
   --autorizacao-ref "LAB-PROPRIO" --aprovar "Daniel Medeiros"
+# Logs em TEMPO REAL: vigia o arquivo e alerta na hora (Ctrl+C para;
+# --falar fala ALTO/CRÍTICO; --desde-inicio inclui o que já está lá):
+python3 -m dexx_agente_soc logs /var/log/auth.log --tempo-real --falar \
+  --autorizacao-ref "LAB-PROPRIO" --aprovar "Daniel Medeiros"
 # GlobalSOC ao vivo avulso (precisa estar rodando; offline declara):
 python3 -m dexx_agente_soc globalsoc-ao-vivo
 # Memória/histórico do cliente e verificação da assinatura:
@@ -202,6 +207,21 @@ python3 -m dexx_agente_soc voz --audio comando.wav \
   operador; não coleta de outra máquina sozinho, não lê `.evtx`
   binário (exporte em texto) e ausência de alerta não prova ausência
   de ataque.
+- **Logs em tempo real (`logs --tempo-real`):** tail -f próprio em
+  stdlib (polling `--intervalo`, padrão 0,5s) começando do **fim** do
+  arquivo — alerta antigo não repete; `--desde-inicio` inclui o
+  conteúdo existente. Padrão novo alerta **na hora** em pt-BR com
+  severidade (🔴 CRÍTICO / 🟠 ALTO / 🟡 ATENÇÃO), reusando as mesmas
+  detecções da varredura; alerta já emitido **não duplica** — só
+  volta se o risco subir (força bruta escalando). Trata **rotação**
+  (drena o arquivo antigo e segue o novo), **truncamento** e arquivo
+  que some/reaparece; linha parcial espera o `\n`; **Ctrl+C** encerra
+  limpo com resumo. `--falar` fala alerta ALTO/CRÍTICO com a voz
+  local; `--duracao N` para sozinho (demo/teste). Auditoria
+  hash-chain de início/alertas/rotação/fim, sem gravar o conteúdo do
+  log. Limites: só arquivo regular onde o agente roda (sem
+  pasta/`.gz` no tempo real, sem coleta remota) — é vigia local, não
+  SIEM; `auth.log` pode pedir sudo para leitura.
 - **GlobalSOC ao vivo (`globalsoc-ao-vivo` +
   `autonomo --globalsoc-ao-vivo`):** cliente HTTP stdlib para a API
   local do GlobalSOC **rodando** (`/api/health`, `/api/overview`,
@@ -261,7 +281,7 @@ Requer Python 3.10+. Nenhuma dependência externa, nenhuma chave de API.
 python3 -m pytest tests/ -q
 ```
 
-92 testes: heurísticas do Verificador, priorização KEV, bloqueio sem
+102 testes: heurísticas do Verificador, priorização KEV, bloqueio sem
 aprovação, aprovação registrada, prompt-injection neutralizada,
 integridade e adulteração da hash-chain, relatório com evidência; na
 frente OffSec, bloqueio sem autorização escrita/fora do escopo/fora da
@@ -274,8 +294,11 @@ portas/serviços/versões, risco de porta sensível/desconhecida,
 antes/depois de portas e alertas de mudança de risco; nos logs,
 força bruta SSH/RDP, sucesso após falhas, usuário novo, sudo,
 serviço/porta, erro TLS, journal/.gz/pasta e segredo mascarado; no
-GlobalSOC ao vivo, priorização por score, campo ausente declarado,
-offline indisponível sem inventar e token fora da auditoria.
+tempo real, alerta imediato sem duplicar, escalada que reemite,
+linha parcial, rotação/truncamento/ausência, Ctrl+C limpo e voz só
+ALTO/CRÍTICO; no GlobalSOC ao vivo, priorização por score, campo
+ausente declarado, offline indisponível sem inventar e token fora
+da auditoria.
 
 ## Segurança e LGPD
 
@@ -297,7 +320,8 @@ Estruturado para evoluir em versões semanais no mesmo repositório:
   antes/depois, memória por cliente, GlobalSOC local, microfone
   opcional, relatório assinado por hash, parser estruturado de nmap
   com risco por porta, antes/depois visual, alertas de mudança,
-  varredura de logs locais e GlobalSOC ao vivo (API local).
+  varredura de logs locais, monitoramento de logs em tempo real
+  (`logs --tempo-real`) e GlobalSOC ao vivo (API local).
 
 Nada do roadmap está entregue até sair em versão com testes.
 
