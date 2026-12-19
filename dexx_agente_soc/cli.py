@@ -23,6 +23,8 @@ from .catalogo import (CATEGORIAS, CatalogoBlocked, catalogo_texto,
                        coletar_catalogo)
 import json as _json
 from .painel import painel_de_relatorio, salvar_painel
+from .dashboard import (DashboardBlocked, coletar_dados_dashboard,
+                        salvar_dashboard, servir_dashboard)
 from .webhook import WebhookBlocked, enviar_alerta_webhook
 from .coleta import ColetaBlocked, PlanoColeta, executar_coleta
 from .assinatura import (assinar_relatorio, carregar_ou_criar_chave,
@@ -218,6 +220,34 @@ def main(argv=None) -> int:
     cl.add_argument("--analisar", action="store_true",
                     help="após coletar, já varre o arquivo com o comando logs")
     cl.add_argument("--painel", metavar="ARQUIVO.html")
+    db = sub.add_parser("dashboard", help="central SOC visual local: risco, alertas, acessos linha a linha, SIEM/EDR, catálogo, antes/depois e todos os comandos em cards copy-paste; snapshot HTML ou servidor só localhost")
+    db.add_argument("--logs", metavar="CAMINHOS",
+                    help="logs locais separados por vírgula (sem isto "
+                         "e sem --siem-edr usa os exemplos sintéticos "
+                         "rotulados)")
+    db.add_argument("--siem-edr", metavar="CAMINHOS",
+                    help="exports SIEM/EDR locais separados por vírgula")
+    db.add_argument("--saida", default="dashboard.html",
+                    help="snapshot HTML (padrão dashboard.html)")
+    db.add_argument("--servir", type=int, metavar="PORTA",
+                    help="serve ao vivo em localhost nesta porta "
+                         "(relê as fontes a cada acesso/refresh)")
+    db.add_argument("--host", default="127.0.0.1",
+                    help="só localhost (127.0.0.1/localhost/::1); "
+                         "outro host é recusado")
+    db.add_argument("--refresh", type=int, default=5,
+                    help="segundos de refresh no modo --servir "
+                         "(padrão 5)")
+    db.add_argument("--cliente",
+                    help="cliente p/ antes/depois da última rodada")
+    db.add_argument("--diretorio", default=str(DIR_PADRAO),
+                    help="pasta local de rodadas (antes/depois)")
+    db.add_argument("--sem-catalogo", action="store_true",
+                    help="não inclui o resumo do catálogo Kali")
+    db.add_argument("--autorizacao-ref", required=True,
+                    help="referência da autorização do dono dos "
+                         "logs/alertas")
+    db.add_argument("--aprovar", metavar="NOME", required=True)
     t = sub.add_parser("rastreio", help="rastreio transparente de abertura de e-mail")
     t.add_argument("--registro", default=str(REGISTRO_PADRAO),
         help="arquivo local do registro de rastreio")
@@ -307,6 +337,36 @@ def main(argv=None) -> int:
                                              "painel": str(destino)})
         print(f"Painel local gerado: {destino} (abra no navegador, "
               "sem servidor externo)")
+        return 0
+    if args.cmd == "dashboard":
+        coleta = dict(
+            logs=[x.strip() for x in (args.logs or "").split(",")
+                  if x.strip()],
+            siem_edr=[x.strip() for x in (args.siem_edr or "").split(",")
+                      if x.strip()],
+            autorizacao_ref=args.autorizacao_ref,
+            aprovador=args.aprovar, diretorio=args.diretorio,
+            cliente=args.cliente,
+            incluir_catalogo=not args.sem_catalogo)
+        try:
+            if args.servir:
+                servir_dashboard(agent, host=args.host,
+                                 porta=args.servir,
+                                 refresh_segundos=args.refresh,
+                                 **coleta)
+                return 0
+            dados = coletar_dados_dashboard(agent, **coleta)
+            destino = salvar_dashboard(dados, args.saida)
+        except (DashboardBlocked, LogsBlocked, SiemEdrBlocked,
+                OSError) as e:
+            print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
+        print(f"Dashboard SOC local gerado: {destino} "
+              f"(risco máximo {dados['risco_max']}/100, "
+              f"{dados['total_alertas']} alerta(s), "
+              f"{len(dados['acessos'])} acesso(s)/erro(s) web"
+              + (", EXEMPLO SINTÉTICO" if dados["sintetico"] else "")
+              + "). Abra no navegador; snapshot estático — p/ ao "
+              "vivo use --servir PORTA (só localhost).")
         return 0
     if args.cmd == "coletar-logs":
         plano = PlanoColeta(
