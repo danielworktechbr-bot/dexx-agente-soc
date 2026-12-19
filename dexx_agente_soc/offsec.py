@@ -211,3 +211,21 @@ class OffSecAgent:
             ["Confrontar portas/serviços com o inventário esperado.",
              "Fechar ou proteger o que não deveria estar exposto.",
              "Repetir após correção, dentro de nova janela autorizada."])
+
+def autorizacao_janela_automatica(referencia: str, autorizante: str,
+                                  escopo: list[str],
+                                  agora: datetime | None = None) -> Authorization:
+    """Autorização escrita com janela automática: agora-5min até agora+2h.
+
+    A janela é calculada, mas referência/autorizante/escopo continuam
+    obrigatórios e validados em planejar() — janela automática não
+    substitui autorização escrita.
+    """
+    from datetime import timedelta
+    agora = agora or datetime.now().astimezone()
+    if agora.tzinfo is None:
+        agora = agora.astimezone()
+    return Authorization(referencia=referencia, autorizante=autorizante,
+                         escopo=list(escopo),
+                         janela_inicio=agora - timedelta(minutes=5),
+                         janela_fim=agora + timedelta(hours=2), escrita=True)
