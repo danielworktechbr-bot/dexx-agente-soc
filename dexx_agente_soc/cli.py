@@ -18,6 +18,9 @@ from .tools import Finding
 from .globalsoc import (GlobalSocBlocked, findings_globalsoc,
                        findings_globalsoc_ao_vivo)
 from .logs import LogsBlocked, findings_logs, monitorar_logs_tempo_real
+from .painel import painel_de_relatorio, salvar_painel
+from .webhook import WebhookBlocked, enviar_alerta_webhook
+from .coleta import ColetaBlocked, PlanoColeta, executar_coleta
 from .assinatura import (assinar_relatorio, carregar_ou_criar_chave,
                          verificar_relatorio)
 from pathlib import Path
@@ -121,6 +124,11 @@ def main(argv=None) -> int:
     au.add_argument("--assinar", action="store_true",
                     help="assina o relatório com HMAC local (chave em ~/.dexx-agente-soc)")
     au.add_argument("--sem-voz", action="store_true", help="não fala o resumo, só texto")
+    au.add_argument("--painel", metavar="ARQUIVO.html",
+                    help="gera painel visual local HTML da rodada")
+    au.add_argument("--webhook", action="store_true",
+                    help="envia alerta alto/crítico ao webhook da env "
+                         "DEXX_ALERTA_WEBHOOK_URL")
     au.add_argument("--diretorio", default=str(DIR_PADRAO),
                     help="pasta local de rodadas/memória/chave")
     lg = sub.add_parser("logs", help="varredura de logs locais: força bruta SSH/RDP, sucesso após falhas, usuário novo, sudo, serviço/porta, erro TLS")
@@ -145,6 +153,14 @@ def main(argv=None) -> int:
     lg.add_argument("--falar", action="store_true",
                     help="fala alerta ALTO/CRÍTICO com a voz local "
                          "(espeak-ng/SAPI; sem motor, segue em texto)")
+    lg.add_argument("--sem-acessos", action="store_true",
+                    help="tempo real sem imprimir cada acesso web "
+                         "(só alertas); padrão mostra IP/método/página/status")
+    lg.add_argument("--webhook", action="store_true",
+                    help="alerta no celular via webhook da env "
+                         "DEXX_ALERTA_WEBHOOK_URL (token só por env)")
+    lg.add_argument("--painel", metavar="ARQUIVO.html",
+                    help="gera painel visual local HTML dos achados")
     gv = sub.add_parser("globalsoc-ao-vivo", help="consulta a API local do GlobalSOC rodando e prioriza CVE (offline declara indisponível)")
     gv.add_argument("--url", default="",
                     help="padrão DEXX_GLOBALSOC_URL ou http://127.0.0.1:8000")
@@ -155,6 +171,25 @@ def main(argv=None) -> int:
     va = sub.add_parser("verificar-assinatura", help="verifica relatório assinado (HMAC local)")
     va.add_argument("arquivo")
     va.add_argument("--diretorio", default=str(DIR_PADRAO))
+    pn = sub.add_parser("painel", help="painel visual local HTML gerado do relatório Markdown (sem servidor)")
+    pn.add_argument("relatorio", help="relatório .md já gerado pelo agente")
+    pn.add_argument("--saida", default="painel.html")
+    cl = sub.add_parser("coletar-logs", help="coleta autorizada de log de outra máquina via SCP (dry-run padrão) ou arquivo entregue")
+    cl.add_argument("--host", required=True)
+    cl.add_argument("--usuario", required=True)
+    cl.add_argument("--caminho-remoto", required=True,
+                    help="ex.: /var/log/nginx/access.log")
+    cl.add_argument("--destino", required=True, help="arquivo local .log/.txt/.gz")
+    cl.add_argument("--porta", type=int, default=22)
+    cl.add_argument("--autorizacao-ref", required=True)
+    cl.add_argument("--autorizante", required=True)
+    cl.add_argument("--escopo", required=True, help="hosts autorizados separados por vírgula")
+    cl.add_argument("--aprovar", metavar="NOME", required=True)
+    cl.add_argument("--executar", action="store_true",
+                    help="executa o SCP por chave; sem a flag é dry-run")
+    cl.add_argument("--analisar", action="store_true",
+                    help="após coletar, já varre o arquivo com o comando logs")
+    cl.add_argument("--painel", metavar="ARQUIVO.html")
     t = sub.add_parser("rastreio", help="rastreio transparente de abertura de e-mail")
     t.add_argument("--registro", default=str(REGISTRO_PADRAO),
         help="arquivo local do registro de rastreio")
@@ -223,7 +258,48 @@ def main(argv=None) -> int:
             ["Confrontar com o inventário esperado; fechar o desnecessário."])
         print(agent.report([finding]))
         return 0
+    if args.cmd == "painel":
+        try:
+            destino = painel_de_relatorio(args.relatorio, args.saida)
+        except (OSError, ValueError) as e:
+            print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
+        agent.audit.append("painel_gerado", {"relatorio": args.relatorio,
+                                             "painel": str(destino)})
+        print(f"Painel local gerado: {destino} (abra no navegador, "
+              "sem servidor externo)")
+        return 0
+    if args.cmd == "coletar-logs":
+        plano = PlanoColeta(
+            host=args.host, usuario=args.usuario,
+            caminho_remoto=args.caminho_remoto, destino_local=args.destino,
+            autorizacao_ref=args.autorizacao_ref,
+            autorizante=args.autorizante,
+            escopo=[x.strip() for x in args.escopo.split(",") if x.strip()],
+            aprovador=args.aprovar, porta=args.porta)
+        try:
+            finding = executar_coleta(agent, plano, executar=args.executar)
+            findings = [finding]
+            if args.executar and args.analisar:
+                findings += findings_logs(
+                    agent, [args.destino],
+                    autorizacao_ref=args.autorizacao_ref,
+                    aprovador=args.aprovar)
+            if args.painel:
+                salvar_painel(findings, args.painel)
+                print(f"Painel local gerado: {args.painel}")
+        except (ColetaBlocked, LogsBlocked, ValueError) as e:
+            print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
+        print(agent.report(findings))
+        return 0
     if args.cmd == "logs":
+        webhook_fn = None
+        if args.webhook:
+            try:
+                # valida env sem enviar nada (risco 0 = ignorado)
+                enviar_alerta_webhook(Finding("logs", "validação", 0))
+            except WebhookBlocked as e:
+                print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
+            webhook_fn = enviar_alerta_webhook
         if args.tempo_real:
             try:
                 monitorar_logs_tempo_real(
@@ -234,6 +310,8 @@ def main(argv=None) -> int:
                     janela_minutos=args.janela_minutos,
                     intervalo=args.intervalo, duracao=args.duracao,
                     desde_inicio=args.desde_inicio,
+                    mostrar_acessos=not args.sem_acessos,
+                    webhook_fn=webhook_fn,
                     falar_fn=falar if args.falar else None)
             except LogsBlocked as e:
                 print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
@@ -250,6 +328,22 @@ def main(argv=None) -> int:
         except LogsBlocked as e:
             print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
         print(agent.report(findings))
+        if webhook_fn:
+            for f in findings[1:]:
+                r = webhook_fn(f)
+                if not r.get("ignorado"):
+                    agent.audit.append("logs_webhook", {
+                        "titulo": f.title, "risco": f.risk,
+                        **{k: r.get(k) for k in
+                           ("enviado", "status", "erro", "destino_host")}})
+                    print("📲 Webhook entregue." if r.get("enviado")
+                          else f"⚠️ Webhook NÃO entregou: {r.get('erro')}")
+        if args.painel:
+            try:
+                salvar_painel(findings, args.painel)
+            except (OSError, ValueError) as e:
+                print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
+            print(f"Painel local gerado: {args.painel}")
         return 0
     if args.cmd == "globalsoc-ao-vivo":
         try:
@@ -321,6 +415,26 @@ def main(argv=None) -> int:
                 Path(args.relatorio).write_text(texto, encoding="utf-8")
                 print(f"Relatório salvo em {args.relatorio}"
                       + (" (assinado)" if args.assinar else ""))
+            if args.painel:
+                salvar_painel(resultado["findings"], args.painel,
+                              titulo=f"DEXX Agente SOC — {args.cliente}")
+                print(f"Painel local gerado: {args.painel}")
+            if args.webhook:
+                for f in resultado["findings"]:
+                    try:
+                        r = enviar_alerta_webhook(f)
+                    except WebhookBlocked as e:
+                        print(f"⚠️ Webhook bloqueado: {e}",
+                              file=sys.stderr)
+                        break
+                    if not r.get("ignorado"):
+                        agent.audit.append("autonomo_webhook", {
+                            "titulo": f.title, "risco": f.risk,
+                            **{k: r.get(k) for k in
+                               ("enviado", "status", "erro",
+                                "destino_host")}})
+                        print("📲 Webhook entregue." if r.get("enviado")
+                              else f"⚠️ Webhook NÃO entregou: {r.get('erro')}")
             resumo = resumo_rodada(resultado)
             if args.sem_voz:
                 print(f"Resumo: {resumo}")

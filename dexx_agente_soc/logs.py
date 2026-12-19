@@ -29,6 +29,12 @@ volta se o risco subir (ex.: força bruta escalando). Auditoria
 hash-chain de início/alertas/rotação/fim, sem gravar o conteúdo do
 log. Só arquivo regular (sem pasta/.gz no tempo real) e só onde o
 agente roda: não é coleta remota nem SIEM.
+
+Acesso web/serviço: linhas de access.log/error.log Apache/Nginx são
+reconhecidas na varredura e no tempo real — cada acesso aparece na
+tela na hora (IP, método, página, status) e o agrupado alerta
+varredura de páginas sensíveis, 404 em massa, POST suspeito, 5xx e
+erro grave. `--sem-acessos` esconde a linha por acesso (alertas ficam).
 """
 from __future__ import annotations
 import gzip, hashlib, os, re, time
@@ -37,6 +43,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from .tools import Finding
 from .nmap_parser import _SENSIVEIS
+from .acesso_web import (analisar_acessos_web, formatar_acesso_tempo_real,
+                         parse_linha_web)
 
 MAX_ARQUIVOS = 20
 MAX_LINHAS_POR_ARQUIVO = 200_000
@@ -257,9 +265,15 @@ def analisar_eventos(eventos, limite_falhas: int = 5,
     achados: list[Finding] = []
     tls_eventos, escutando = [], {}
     sudos, sudos_negados, servicos_iniciados = {}, {}, {}
+    acessos_web, erros_web = [], []
 
     for e in eventos:
         texto = e["texto"]
+        web = parse_linha_web(texto, e["fonte"])
+        if web:
+            (acessos_web if web["tipo"] == "web_acesso"
+             else erros_web).append(web)
+            continue
         m = _RE_FALHA_SSH.search(texto)
         if m:
             usuario = m.group(2) or m.group(4) or m.group(7) or "?"
@@ -458,6 +472,7 @@ def analisar_eventos(eventos, limite_falhas: int = 5,
             ["Renovar certificado vencido; investigar origem se o "
              "erro for de handshake repetido do mesmo IP."]))
 
+    achados += analisar_acessos_web(acessos_web, erros_web)
     return sorted(achados, key=lambda f: -f.risk)
 
 
@@ -474,9 +489,11 @@ def findings_logs(agent, caminhos, autorizacao_ref: str = "",
         fontes.append(meta)
         eventos += _normalizar(linhas, str(p))
     achados = analisar_eventos(eventos, limite_falhas, janela_minutos)
+    total_acessos_web = sum(1 for e in eventos
+                            if parse_linha_web(e["texto"], e["fonte"]))
     agent.audit.append("logs_varredura", {
         "fontes": fontes, "ignorados": ignorados[:20],
-        "eventos": len(eventos), "alertas": len(achados),
+        "eventos": len(eventos), "acessos_web": total_acessos_web, "alertas": len(achados),
         "risco_max": max((f.risk for f in achados), default=0),
         "autorizacao_ref": autorizacao_ref, "aprovador": aprovador,
         "limite_falhas": limite_falhas, "janela_minutos": janela_minutos})
@@ -486,6 +503,7 @@ def findings_logs(agent, caminhos, autorizacao_ref: str = "",
         f"{len(eventos)} evento(s)",
         max((f.risk for f in achados), default=0),
         [f"Fontes lidas: {', '.join(f['arquivo'] for f in fontes)}.",
+         f"Acessos/erros web reconhecidos: {total_acessos_web}.",
          "Só log onde o agente roda ou arquivo entregue pelo operador; "
          "ausência de alerta não prova ausência de ataque (log pode "
          "ter rotacionado/apagado)."]
@@ -496,6 +514,7 @@ def findings_logs(agent, caminhos, autorizacao_ref: str = "",
             for f in fontes if f["truncado"]]),
         {"perfil": "logs", "alvo": fontes[0]["arquivo"],
          "fontes": fontes, "eventos": len(eventos),
+         "acessos_web": total_acessos_web,
          "total_alertas": len(achados), "dry_run": False},
         ["Tratar alertas ALTO/CRÍTICO primeiro; repetir na rodada "
          "autônoma para antes/depois."])
@@ -621,6 +640,8 @@ def monitorar_logs_tempo_real(agent, caminhos, autorizacao_ref: str = "",
                               duracao: float | None = None,
                               desde_inicio: bool = False,
                               emitir=None, falar_fn=None,
+                              mostrar_acessos: bool = True,
+                              webhook_fn=None,
                               sleep_fn=time.sleep,
                               max_ciclos: int | None = None) -> dict:
     """Vigia arquivo(s) de log e alerta na hora quando padrão novo surge.
@@ -674,7 +695,8 @@ def monitorar_logs_tempo_real(agent, caminhos, autorizacao_ref: str = "",
         "desde_inicio": desde_inicio, "intervalo": intervalo,
         "limite_falhas": limite_falhas, "janela_minutos": janela_minutos,
         "autorizacao_ref": autorizacao_ref, "aprovador": aprovador,
-        "voz": bool(falar_fn)})
+        "voz": bool(falar_fn), "mostrar_acessos": mostrar_acessos,
+        "webhook": bool(webhook_fn)})
     emitir("Monitorando logs em tempo real: "
            + ", ".join(str(f.caminho) for f in fontes)
            + (" (desde o início do arquivo)" if desde_inicio else
@@ -695,6 +717,10 @@ def monitorar_logs_tempo_real(agent, caminhos, autorizacao_ref: str = "",
         for e in novos:
             e["ordem"] = ordem_global
             ordem_global += 1
+            if mostrar_acessos:
+                web = parse_linha_web(e["texto"], e["fonte"])
+                if web:
+                    emitir(formatar_acesso_tempo_real(web))
         eventos.extend(novos)
         if len(eventos) > MAX_EVENTOS_TEMPO_REAL:
             del eventos[:-MAX_EVENTOS_TEMPO_REAL]
@@ -718,6 +744,23 @@ def monitorar_logs_tempo_real(agent, caminhos, autorizacao_ref: str = "",
                 "chave_sha256": hashlib.sha256(
                     chave.encode()).hexdigest(),
                 "escalada": anterior is not None})
+            if webhook_fn:
+                try:
+                    resultado_hook = webhook_fn(achado)
+                except Exception as exc:  # webhook nunca derruba o monitor
+                    resultado_hook = {"enviado": False,
+                                      "erro": f"{type(exc).__name__}: {exc}"}
+                if not resultado_hook.get("ignorado"):
+                    agent.audit.append("logs_tempo_real_webhook", {
+                        "titulo": achado.title, "risco": achado.risk,
+                        **{k: resultado_hook.get(k) for k in
+                           ("enviado", "status", "erro", "destino_host")}})
+                    if resultado_hook.get("enviado"):
+                        emitir("  📲 Alerta enviado ao webhook "
+                               f"({resultado_hook.get('destino_host')}).")
+                    else:
+                        emitir("  ⚠️ Webhook NÃO entregou: "
+                               f"{resultado_hook.get('erro', 'sem detalhe')}")
             if falar_fn and achado.risk >= 70:
                 titulo = re.sub(r"^\[[^\]]+\]\s*", "", achado.title)
                 try:
