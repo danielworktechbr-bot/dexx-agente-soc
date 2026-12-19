@@ -20,6 +20,13 @@ memória mínima e auditoria hash-chain de tudo que foi feito.
    registro minimizado (0.2.1).
 4. **Comando único + voz local** — `iniciar` e `voz` governados (0.3.0).
 5. **Perfis web** — TLS, HTTP e DNS/e-mail governados (0.3.1).
+6. **Especialista autônoma** — agenda, coleta, compara antes/depois,
+   memória por cliente, GlobalSOC local, microfone opcional e relatório
+   assinado por hash (0.5.0).
+7. **Logs + GlobalSOC ao vivo** — varredura de logs locais com alertas
+   (força bruta SSH/RDP, sucesso após falhas, usuário novo, sudo,
+   serviço/porta, erro TLS) e consulta à API local do GlobalSOC
+   rodando, priorizando CVE no relatório (0.5.0, etapa logs/ao vivo).
 
 ## O que ele faz (SOC defensivo)
 
@@ -120,6 +127,97 @@ HTTPS, cabeçalhos de segurança e flags de cookie; DNS lê SPF, DKIM
 governança do OffSec: sem autorização escrita, escopo, janela e
 aprovação humana, bloqueia (testado). Python puro, Windows e Kali.
 
+## Especialista autônoma governada (0.5.0)
+
+Ele trabalha sozinho **dentro do plano aprovado** e só chama o humano para
+aprovar ação externa nova (alvo/perfil fora do plano/memória bloqueia a
+rodada sem `--confirmar-novos`). Dry-run por padrão.
+
+```bash
+# Rodada de teste agora (dry-run) + relatório assinado + resumo falado
+python3 -m dexx_agente_soc autonomo --agora --cliente "Lab Proprio" \
+  --alvos 192.168.1.5 --perfis nmap-servicos,tls,http,dns \
+  --autorizacao-ref "LAB-PROPRIO" --autorizante "Daniel Medeiros" \
+  --escopo 192.168.1.5 --aprovar "Daniel Medeiros" \
+  --relatorio relatorio.md --assinar
+# Agenda diária/semanal: imprime cron + systemd + schtasks (não instala)
+python3 -m dexx_agente_soc autonomo --agendar --cliente "Lab Proprio" \
+  --alvos 192.168.1.5 --escopo 192.168.1.5 \
+  --autorizacao-ref "LAB-PROPRIO" --autorizante "Daniel Medeiros" \
+  --aprovar "Daniel Medeiros" --frequencia diaria --hora 03:00
+# Coleta real agendada: mesmo plano com --executar (autorização continua exigida)
+# GlobalSOC local junto da rodada (export JSON/CSV, sem inventar campo):
+#   acrescente --globalsoc export-globalsoc.json
+# Logs da própria máquina + GlobalSOC ao vivo junto da rodada:
+#   acrescente --logs /var/log/auth.log --globalsoc-ao-vivo
+# Varredura de logs avulsa (Kali; Windows: py + security.txt exportado):
+python3 -m dexx_agente_soc logs /var/log/auth.log \
+  --autorizacao-ref "LAB-PROPRIO" --aprovar "Daniel Medeiros"
+python3 -m dexx_agente_soc logs examples/auth-exemplo.log \
+  --autorizacao-ref "LAB-PROPRIO" --aprovar "Daniel Medeiros"
+# GlobalSOC ao vivo avulso (precisa estar rodando; offline declara):
+python3 -m dexx_agente_soc globalsoc-ao-vivo
+# Memória/histórico do cliente e verificação da assinatura:
+python3 -m dexx_agente_soc autonomo --historico --cliente "Lab Proprio" \
+  --alvos 192.168.1.5 --escopo 192.168.1.5 \
+  --autorizacao-ref "LAB-PROPRIO" --autorizante "Daniel Medeiros" \
+  --aprovar "Daniel Medeiros"
+python3 -m dexx_agente_soc verificar-assinatura relatorio.md
+# Microfone direto opcional (sounddevice + Vosk/Whisper locais; fallback texto):
+python3 -m dexx_agente_soc voz --microfone 5 \
+  --autorizacao-ref "LAB-PROPRIO" --autorizante "Daniel Medeiros" \
+  --escopo 192.168.1.5 --aprovar "Daniel Medeiros"
+python3 -m dexx_agente_soc voz --audio comando.wav \
+  --autorizacao-ref "LAB-PROPRIO" --autorizante "Daniel Medeiros" \
+  --escopo 192.168.1.5 --aprovar "Daniel Medeiros"
+```
+
+- **Parser estruturado de nmap:** a saída `-oN` vira inventário
+  (host, porta, protocolo, serviço, versão como reportada — nunca
+  inventada) com **risco explicável por porta** (SMB/RDP/banco/Redis/
+  Telnet/Docker expostos = alerta com ação) e tabela visual no
+  relatório. Também lê arquivo já coletado, sem varrer nada:
+  `python3 -m dexx_agente_soc nmap-arquivo examples/saida-nmap-exemplo.txt`
+- **Antes/depois visual + alertas de mudança:** cada rodada salva
+  localmente (`~/.dexx-agente-soc/rodadas.json`, 0600) e o relatório
+  mostra tabela Antes × Agora (Δ risco, piorou/melhorou/igual/novo/
+  resolvido) e **alertas**: risco subiu forte ou cruzou 70 = ALTO,
+  porta nova (sensível = ALTO), versão que mudou = ATENÇÃO, porta
+  fechada/risco que caiu = POSITIVO. O resumo falado avisa alerta alto.
+- **Memória por cliente:** plano aprovado + resumo das rodadas em
+  `~/.dexx-agente-soc/memoria-<cliente>.json` (0600), minimizada.
+- **GlobalSOC:** lê export local JSON/CSV, registra SHA-256 da fonte na
+  auditoria e prioriza CVE com CVSS/EPSS/KEV **quando o arquivo traz**;
+  campo ausente é declarado ausente, nunca inventado. Sem rede.
+- **Logs locais (`logs` + `autonomo --logs`):** lê arquivo/pasta onde o
+  agente roda — `auth.log`/`syslog`, journal exportado
+  (`journalctl -o export`), Windows Security exportado em texto
+  (`wevtutil qe Security /f:text`), `.gz` rotacionado — e alerta com
+  severidade, evidência (segredo mascarado) e ação: **força bruta
+  SSH/RDP** (falhas agrupadas por origem/usuário em janela),
+  **login com sucesso após falhas**, **usuário novo**, **sudo**
+  (uso, shell root, fora do sudoers), **serviço/porta escutando** e
+  **erro TLS/certificado**. Na rodada autônoma entra no antes/depois.
+  Limite honesto: só log onde o agente roda ou arquivo entregue pelo
+  operador; não coleta de outra máquina sozinho, não lê `.evtx`
+  binário (exporte em texto) e ausência de alerta não prova ausência
+  de ataque.
+- **GlobalSOC ao vivo (`globalsoc-ao-vivo` +
+  `autonomo --globalsoc-ao-vivo`):** cliente HTTP stdlib para a API
+  local do GlobalSOC **rodando** (`/api/health`, `/api/overview`,
+  `/api/vulnerabilities`; padrão `http://127.0.0.1:8000`, URL via
+  `--globalsoc-url`/`DEXX_GLOBALSOC_URL`, token opcional só via
+  `DEXX_GLOBALSOC_TOKEN`, timeout e teto de resposta). Prioriza CVE
+  pelo score/banda do próprio GlobalSOC (ou CVSS+EPSS+KEV quando a
+  API traz). **Offline/erro: declara INDISPONÍVEL e não inventa
+  nenhum dado.** Token nunca entra em argumento, relatório ou
+  auditoria.
+- **Relatório assinado:** HMAC-SHA256 com chave local (0600) — prova
+  integridade/origem local, **não** é certificado ICP-Brasil.
+- **Microfone:** gravação/transcrição 100% locais e opcionais
+  (sounddevice + Vosk com `DEXX_VOSK_MODELO` ou Whisper local); sem eles,
+  fallback texto/ditado. Nenhuma API paga.
+
 ## O que ele NÃO faz
 
 - Não escaneia sistema sem autorização escrita do dono, escopo definido,
@@ -133,7 +231,8 @@ aprovação humana, bloqueia (testado). Python puro, Windows e Kali.
 - A consulta Hunt de rede em si ainda não executa nesta versão: o agente
   planeja, exige aprovação e registra; a execução usa o
   [DEXX Hunt](https://github.com/danielworktechbr-bot/dexx-hunt).
-- Sem voz, sem agendamento e sem multi-cliente nesta versão (roadmap).
+- Autonomia só dentro do plano aprovado: alvo/perfil novo espera
+  aprovação humana explícita (freio testado).
 
 ## Como rodar
 
@@ -162,7 +261,7 @@ Requer Python 3.10+. Nenhuma dependência externa, nenhuma chave de API.
 python3 -m pytest tests/ -q
 ```
 
-30 testes: heurísticas do Verificador, priorização KEV, bloqueio sem
+92 testes: heurísticas do Verificador, priorização KEV, bloqueio sem
 aprovação, aprovação registrada, prompt-injection neutralizada,
 integridade e adulteração da hash-chain, relatório com evidência; na
 frente OffSec, bloqueio sem autorização escrita/fora do escopo/fora da
@@ -170,7 +269,13 @@ janela/sem aprovação, allowlist sem exploração, alvo com injeção recusado
 e dry-run que não executa; no rastreio, bloqueio sem base
 legal/transparência, token único guardado só como hash, abertura só com
 data/hora (sem IP/fingerprint), pixel servido igual para token inválido
-e expurgo por retenção.
+e expurgo por retenção; no parser nmap, estrutura de
+portas/serviços/versões, risco de porta sensível/desconhecida,
+antes/depois de portas e alertas de mudança de risco; nos logs,
+força bruta SSH/RDP, sucesso após falhas, usuário novo, sudo,
+serviço/porta, erro TLS, journal/.gz/pasta e segredo mascarado; no
+GlobalSOC ao vivo, priorização por score, campo ausente declarado,
+offline indisponível sem inventar e token fora da auditoria.
 
 ## Segurança e LGPD
 
@@ -182,18 +287,17 @@ retenção curta por padrão. Detalhes em [SECURITY.md](SECURITY.md).
 
 Estruturado para evoluir em versões semanais no mesmo repositório:
 
-- **0.2.1 (esta)** — rastreio de abertura transparente/consentido
+- **0.2.1** — rastreio de abertura transparente/consentido
   (pixel 1x1, token por envio, registro minimizado, relatório por
   campanha) sobre a 0.2.0: frente OffSec autorizada, allowlist Kali
   (nmap serviços/portas), dry-run padrão, autorização/escopo/janela/
   aprovação.
-- **0.3.x (planejado)** — novos perfis defensivos na allowlist (ex.:
-  inventário TLS), parser de saída estruturado, relatório comparativo
-  antes/depois da correção.
-- **0.4.x (planejado)** — conectores GlobalSOC ao vivo, varreduras
-  agendadas com deduplicação dentro de janela autorizada.
-- **0.5.x (planejado)** — memória longa por cliente, exportação PDF
-  assinada, voz pt-BR.
+- **0.5.0 (esta)** — especialista autônoma governada: agendamento
+  diário/semanal (cron/systemd/schtasks), coleta nmap+TLS/HTTP/DNS,
+  antes/depois, memória por cliente, GlobalSOC local, microfone
+  opcional, relatório assinado por hash, parser estruturado de nmap
+  com risco por porta, antes/depois visual, alertas de mudança,
+  varredura de logs locais e GlobalSOC ao vivo (API local).
 
 Nada do roadmap está entregue até sair em versão com testes.
 

@@ -1,5 +1,61 @@
 # Changelog — DEXX Agente SOC
 
+## 0.5.0 — 2026-12-19
+- Especialista autônoma governada (`autonomo`): agendamento diário/semanal
+  gerando linha cron, units systemd e comando schtasks do Windows (não
+  instala nada sozinho), modo `--agora` para teste, coleta governada
+  nmap+TLS/HTTP/DNS nos escopos aprovados, comparação antes/depois entre
+  rodadas salvas localmente, resumo falado pela voz existente e relatório
+  com auditoria hash-chain. Dry-run por padrão.
+- Freio humano: alvo/perfil novo em relação ao plano/memória do cliente
+  bloqueia a rodada sem `--confirmar-novos` (testado).
+- Memória por cliente local e minimizada (plano aprovado + resumo das
+  rodadas, JSON atômico 0600).
+- Integração GlobalSOC por arquivo local JSON/CSV: registra SHA-256 da
+  fonte, prioriza CVE com CVSS/EPSS/KEV quando presentes e declara campo
+  ausente sem inventar valor. Nenhuma rede acessada.
+- Microfone direto opcional (`voz --microfone/--audio`): sounddevice +
+  Vosk (modelo local via DEXX_VOSK_MODELO) ou Whisper local, fallback
+  texto; nenhuma API paga.
+- Relatório assinado por hash (`--assinar` + `verificar-assinatura`):
+  HMAC-SHA256 com chave local 0600; integridade/origem local, não é
+  certificado ICP-Brasil.
+- Parser estruturado de nmap (`nmap_parser.py` + comando local
+  `nmap-arquivo`): host/porta/protocolo/serviço/versão como reportada,
+  risco explicável por porta (SMB/RDP/banco/Redis/Telnet/Docker etc.
+  geram alerta com ação), tabela visual de portas no relatório e
+  inventário estruturado na evidência/auditoria. `open|filtered` não
+  vira porta aberta; versão ausente é declarada, nunca inventada.
+- Antes/depois visual no relatório da rodada: tabela Antes × Agora
+  com Δ risco e estado (piorou/melhorou/igual/novo/resolvido) +
+  seção de alertas de mudança (risco subiu forte/cruzou 70 = ALTO,
+  porta nova sensível = ALTO, versão mudou = ATENÇÃO, porta
+  fechada/risco caiu = POSITIVO); resumo falado avisa alerta alto.
+- Varredura de logs locais (`logs.py` + comando `logs` +
+  `autonomo --logs`): arquivo/pasta onde o agente roda (auth.log/
+  syslog, journal exportado, Windows Security em texto via wevtutil,
+  .gz), detecção explicável pt-BR com severidade/evidência/ação —
+  força bruta SSH/RDP agrupada por origem/usuário em janela, login
+  com sucesso após falhas, usuário novo (UID=0 = crítico), sudo
+  (uso/shell root/fora do sudoers), serviço/porta escutando (risco
+  do parser nmap) e erro TLS/certificado. Segredo mascarado na
+  evidência, teto de arquivos/linhas declarado, auditoria hash-chain
+  com SHA-256 das fontes (nunca o conteúdo inteiro). Na rodada
+  autônoma entra no antes/depois e o resumo falado avisa risco alto.
+  Limites: só log local/arquivo entregue, sem coleta remota, sem
+  .evtx binário, ausência de alerta não prova ausência de ataque.
+- GlobalSOC ao vivo (`globalsoc-ao-vivo` +
+  `autonomo --globalsoc-ao-vivo/--globalsoc-url`): cliente HTTP
+  stdlib p/ API local do GlobalSOC rodando (/api/health, /api/
+  overview, /api/vulnerabilities; padrão http://127.0.0.1:8000, URL
+  configurável, token opcional só via DEXX_GLOBALSOC_TOKEN, timeout,
+  teto de resposta, credencial embutida na URL recusada). Prioriza
+  CVE pelo score/banda do GlobalSOC ou CVSS+EPSS+KEV; campo ausente
+  declarado. Offline/erro/timeout: finding INDISPONÍVEL com o erro
+  real, nenhum dado inventado. Token nunca em argumento/auditoria.
+- 92 testes (13 da especialista + 10 do parser/alertas + 10 de
+  logs/GlobalSOC ao vivo). Não publicado ainda nesta etapa.
+
 ## 0.3.1 — 2026-12-18
 - Perfis web defensivos governados (`web`): TLS (validade/protocolo do
   certificado), HTTP (redirect HTTPS, cabeçalhos de segurança, flags de
@@ -49,6 +105,5 @@
   auditoria hash-chain, relatório com evidência. 9 testes.
 
 ## Planejado (não entregue)
-- 0.3.x perfis defensivos adicionais + relatório comparativo.
-- 0.4.x conectores GlobalSOC ao vivo + agendamento em janela autorizada.
-- 0.5.x memória por cliente, PDF assinado, voz natural pt-BR (a voz local gratuita entrou na 0.3.0).
+- GlobalSOC ao vivo por API autorizada (hoje: arquivo local), PDF,
+  voz natural pt-BR e multi-cliente operado (memória local entrou na 0.5.0).
