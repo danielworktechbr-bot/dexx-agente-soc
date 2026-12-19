@@ -11,6 +11,7 @@ from .audit import AuditLog
 from .guard import scan_external
 from .tools import TOOLS, Finding, verificador, threat_intel, hunt_plan
 from .offsec import OffSecAgent, Authorization
+from .webchecks import WebAgent
 
 class ApprovalRequired(Exception):
     pass
@@ -20,6 +21,7 @@ class Orchestrator:
         self.audit = AuditLog()
         self.approvals: set[str] = set()
         self.offsec = OffSecAgent(self.audit)  # mesma auditoria hash-chain
+        self.web = WebAgent(self.audit)
 
     def approve(self, tool: str, approver: str) -> None:
         """Registra aprovação humana explícita para uma ferramenta externa."""
@@ -63,6 +65,35 @@ class Orchestrator:
                                      executar=executar)
         return self.offsec.executar(plano, runner=runner)
 
+    def web_check(self, perfil, alvo, autorizacao, aprovador,
+                  executar=False, runner=None, **opcoes):
+        """TLS/HTTP/DNS governados: dry-run padrão, bloqueio sem trio."""
+        plano = self.web.planejar(perfil, alvo, autorizacao, aprovador,
+                                  executar=executar, **opcoes)
+        return self.web.executar(plano, runner=runner)
+
+    def iniciar(self, alvo, autorizacao, aprovador, executar=False,
+                perfil="nmap-servicos", runner=None, web=None):
+        """Comando único: verificador demo + CVE demo + offsec autorizado.
+
+        Dry-run por padrão; sem autorização/escopo/aprovação o offsec
+        bloqueia (OffSecBlocked) e nada varre.
+        """
+        findings = []
+        findings.append(self.analyze_message(
+            "URGENTE conta bloqueada, clique aqui https://bit.ly/exemplo "
+            "e faça o pix agora mesmo")["finding"])
+        findings.append(self.prioritize_cve("CVE-2026-12345", cvss=9.8,
+                                            epss=0.92, kev=True))
+        findings.append(self.offsec_scan(perfil, alvo, autorizacao, aprovador,
+                                         executar=executar, runner=runner))
+        for perfil_web in (web or []):
+            findings.append(self.web_check(perfil_web, alvo, autorizacao,
+                                           aprovador, executar=executar))
+        self.audit.append("iniciar", {"alvo": alvo, "perfil": perfil,
+                                      "executar": executar})
+        return findings
+
     def report(self, findings: list[Finding], title: str = "Relatório DEXX Agente SOC") -> str:
         lines = [f"# {title}", "",
                  "> Relatório defensivo com evidência. Score é heurística explicável,",
@@ -81,3 +112,4 @@ class Orchestrator:
                   f"- Aprovações registradas: {sorted(self.approvals) or 'nenhuma'}"]
         self.audit.append("report", {"findings": len(findings)})
         return "\n".join(lines) + "\n"
+
