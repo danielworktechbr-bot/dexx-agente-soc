@@ -1,0 +1,2 @@
+2026/12/19 02:13:01 [crit] 123#0: *45 connect() failed (111: Connection refused) while connecting to upstream, client: 198.51.100.20, server: loja.exemplo, request: "GET /api/pedidos HTTP/1.1"
+[Fri Dec 19 02:14:01.123456 2026] [core:error] [pid 321] [client 203.0.113.7:51000] AH00124: Request exceeded the limit of internal redirects
