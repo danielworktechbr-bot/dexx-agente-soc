@@ -16,6 +16,10 @@ memória mínima e auditoria hash-chain de tudo que foi feito.
 1. **SOC defensivo** — detectar, priorizar, mitigar (0.1.0).
 2. **OffSec autorizado** — varredura sincronizada com Kali Linux, somente
    com autorização escrita, escopo, janela e aprovação humana (0.2.0).
+3. **Rastreio de abertura** — pixel 1x1 transparente e consentido, com
+   registro minimizado (0.2.1).
+4. **Comando único + voz local** — `iniciar` e `voz` governados (0.3.0).
+5. **Perfis web** — TLS, HTTP e DNS/e-mail governados (0.3.1).
 
 ## O que ele faz (SOC defensivo)
 
@@ -36,6 +40,85 @@ E o orquestrador que amarra tudo:
   adulteração de registro é detectável (`verify()`).
 - **Relatório exportável** — Markdown com risco, motivos, evidência,
   próximos passos e o estado da auditoria.
+
+## Rastreio de abertura de e-mail (0.2.1)
+
+Pixel 1x1 com **token único por envio** e relatório de aberturas por
+campanha, no mesmo padrão de governança do agente:
+
+- **Transparente e consentido:** a campanha só é criada com **base legal
+  declarada** (LGPD — ex.: consentimento ou legítimo interesse avaliado)
+  e **transparência confirmada**: o destinatário é informado de que a
+  abertura pode ser medida. Sem os dois, a ferramenta bloqueia (testado).
+  Rastrear sem base legal/transparência não é uso suportado.
+- **Minimização:** o registro local guarda só campanha, rótulo do envio
+  e data/hora das aberturas (primeira, última, contagem). **Sem IP**
+  (nem completo nem parcial), sem user-agent, sem fingerprint. O token
+  fica guardado só como hash; o arquivo nasce com permissão `0600` e há
+  expurgo por retenção.
+- **Limite honesto:** clientes de e-mail podem **bloquear imagens/pixel**
+  (abertura real sem registro) e proxies de privacidade podem
+  pré-carregar o pixel (registro sem leitura). **Abertura não é prova
+  absoluta de leitura**, e ausência de registro não prova que não leu.
+
+```bash
+python3 -m dexx_agente_soc rastreio nova-campanha validacao \
+  --base-legal "consentimento" --transparencia
+python3 -m dexx_agente_soc rastreio token validacao empresa-a \
+  --base-url "https://seu-dominio"     # imprime o pixel p/ o HTML do e-mail
+python3 -m dexx_agente_soc rastreio servir   # servidor do pixel (atrás de HTTPS)
+python3 -m dexx_agente_soc rastreio relatorio validacao
+```
+
+## Comando único + voz local gratuita (0.3.0)
+
+```bash
+# Um comando: verificador demo + CVE demo + varredura autorizada
+# (janela automática agora-5min a agora+2h; dry-run sem --executar)
+python3 -m dexx_agente_soc iniciar --alvo 192.168.1.5 \
+  --autorizacao-ref LAB-PROPRIO --autorizante "Daniel Medeiros" \
+  --escopo 192.168.1.5 --aprovar "Daniel Medeiros"
+
+# Voz: ele fala, o agente monta o plano governado, pede confirmação
+# explícita (SIM ou --confirmar), executa e fala o resumo
+python3 -m dexx_agente_soc voz "iniciar varredura no 192.168.1.5" \
+  --autorizacao-ref LAB-PROPRIO --autorizante "Daniel Medeiros" \
+  --escopo 192.168.1.5 --aprovar "Daniel Medeiros"
+```
+
+Limites honestos da voz: síntese **local e gratuita** (espeak-ng no
+Kali, SAPI no Windows — voz robótica; sem motor, cai para texto).
+Reconhecimento é **entrada de texto simulando a transcrição** (o ditado
+do próprio sistema operacional entra igual); Vosk/Whisper locais são
+opcionais e instalados pelo usuário. Nenhuma API paga é exigida ou
+chamada. Voz **não** vira comando livre e **não** substitui autorização
+escrita, escopo, janela e aprovação humana — sem confirmação explícita
+ou fora do escopo, bloqueia (testado).
+
+## Perfis web TLS/HTTP/DNS (0.3.1)
+
+```bash
+# Dry-run por padrão; --executar faz a checagem real no alvo autorizado
+python3 -m dexx_agente_soc web --perfil tls --alvo empresa.com.br \
+  --autorizacao-ref "OS-001" --autorizante "Dono do sistema" \
+  --escopo "empresa.com.br" --aprovar "Daniel"
+python3 -m dexx_agente_soc web --perfil http --alvo empresa.com.br \
+  --autorizacao-ref "OS-001" --autorizante "Dono do sistema" \
+  --escopo "empresa.com.br" --aprovar "Daniel" --executar
+python3 -m dexx_agente_soc web --perfil dns --alvo empresa.com.br \
+  --autorizacao-ref "OS-001" --autorizante "Dono do sistema" \
+  --escopo "empresa.com.br" --aprovar "Daniel" --executar
+# Ou tudo no comando único:
+python3 -m dexx_agente_soc iniciar --alvo empresa.com.br --web tls,http,dns \
+  --autorizacao-ref "OS-001" --autorizante "Dono do sistema" \
+  --escopo "empresa.com.br" --aprovar "Daniel"
+```
+
+TLS lê validade/protocolo do certificado; HTTP confere redirect para
+HTTPS, cabeçalhos de segurança e flags de cookie; DNS lê SPF, DKIM
+(seletor `--seletor-dkim`, padrão `default`) e DMARC públicos. Mesma
+governança do OffSec: sem autorização escrita, escopo, janela e
+aprovação humana, bloqueia (testado). Python puro, Windows e Kali.
 
 ## O que ele NÃO faz
 
@@ -79,12 +162,15 @@ Requer Python 3.10+. Nenhuma dependência externa, nenhuma chave de API.
 python3 -m pytest tests/ -q
 ```
 
-19 testes: heurísticas do Verificador, priorização KEV, bloqueio sem
+30 testes: heurísticas do Verificador, priorização KEV, bloqueio sem
 aprovação, aprovação registrada, prompt-injection neutralizada,
-integridade e adulteração da hash-chain, relatório com evidência — e, na
+integridade e adulteração da hash-chain, relatório com evidência; na
 frente OffSec, bloqueio sem autorização escrita/fora do escopo/fora da
 janela/sem aprovação, allowlist sem exploração, alvo com injeção recusado
-e dry-run que não executa.
+e dry-run que não executa; no rastreio, bloqueio sem base
+legal/transparência, token único guardado só como hash, abertura só com
+data/hora (sem IP/fingerprint), pixel servido igual para token inválido
+e expurgo por retenção.
 
 ## Segurança e LGPD
 
@@ -96,8 +182,11 @@ retenção curta por padrão. Detalhes em [SECURITY.md](SECURITY.md).
 
 Estruturado para evoluir em versões semanais no mesmo repositório:
 
-- **0.2.0 (esta)** — frente OffSec autorizada: allowlist Kali (nmap
-  serviços/portas), dry-run padrão, autorização/escopo/janela/aprovação.
+- **0.2.1 (esta)** — rastreio de abertura transparente/consentido
+  (pixel 1x1, token por envio, registro minimizado, relatório por
+  campanha) sobre a 0.2.0: frente OffSec autorizada, allowlist Kali
+  (nmap serviços/portas), dry-run padrão, autorização/escopo/janela/
+  aprovação.
 - **0.3.x (planejado)** — novos perfis defensivos na allowlist (ex.:
   inventário TLS), parser de saída estruturado, relatório comparativo
   antes/depois da correção.
