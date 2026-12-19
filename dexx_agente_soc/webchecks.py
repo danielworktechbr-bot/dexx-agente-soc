@@ -53,7 +53,7 @@ def _http_real(alvo, timeout=10):
             conn = cls(alvo, porta, timeout=timeout,
                        **({"context": ssl.create_default_context()}
                           if esquema == "https" else {}))
-            conn.request("GET", "/", headers={"User-Agent": "DEXX-Agente-SOC/0.3.1"})
+            conn.request("GET", "/", headers={"User-Agent": "DEXX-Agente-SOC/0.5.0"})
             resp = conn.getresponse(); resp.read(4096)
             out[esquema] = {"status": resp.status,
                             "location": resp.getheader("Location"),

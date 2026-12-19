@@ -5,10 +5,24 @@ from .orchestrator import Orchestrator, ApprovalRequired
 from .offsec import (Authorization, OffSecBlocked, ALLOWLIST,
                      autorizacao_janela_automatica)
 from .webchecks import PERFIS_WEB
-from .voz import VozBlocked, executar_frase, falar, ouvir, parse_frase
+from .voz import (VozBlocked, executar_frase, falar, gravar_microfone,
+                  ouvir, parse_frase, transcrever_audio)
 from .tracking import RegistroRastreio, TrackingBlocked, servir
+from .autonomo import (AutonomoBlocked, PlanoAutonomo, RegistroRodadas,
+                       executar_rodada, gerar_cron, gerar_schtasks,
+                       gerar_systemd, relatorio_rodada, resumo_rodada)
+from .memoria import MemoriaCliente
+from .nmap_parser import (parse_nmap, avaliar_portas,
+                          tabela_portas_markdown)
+from .tools import Finding
+from .globalsoc import (GlobalSocBlocked, findings_globalsoc,
+                       findings_globalsoc_ao_vivo)
+from .logs import LogsBlocked, findings_logs
+from .assinatura import (assinar_relatorio, carregar_ou_criar_chave,
+                         verificar_relatorio)
 from pathlib import Path
 REGISTRO_PADRAO = Path.home() / '.dexx-agente-soc' / 'rastreio.json'
+DIR_PADRAO = Path.home() / '.dexx-agente-soc'
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="dexx-agente-soc",
@@ -67,6 +81,67 @@ def main(argv=None) -> int:
     v.add_argument("--confirmar", action="store_true", help="confirmação explícita do plano (sem ela, pergunta SIM)")
     v.add_argument("--executar", action="store_true", help="executa de verdade; sem a flag é dry-run")
     v.add_argument("--sem-voz", action="store_true", help="não sintetiza voz, só texto")
+    v.add_argument("--audio", help="arquivo .wav p/ transcrição local Vosk/Whisper (fallback texto)")
+    v.add_argument("--microfone", type=float, metavar="SEGUNDOS",
+                   help="grava do microfone direto (sounddevice local opcional)")
+    au = sub.add_parser("autonomo", help="autonomia governada: agenda, coleta, compara antes/depois, fala e reporta (dry-run padrão)")
+    au.add_argument("--agora", action="store_true", help="roda uma rodada agora (teste)")
+    au.add_argument("--agendar", action="store_true", help="imprime cron/systemd/schtasks do plano (não instala)")
+    au.add_argument("--historico", action="store_true", help="mostra memória/resumo do cliente")
+    au.add_argument("--cliente", required=True)
+    au.add_argument("--alvos", required=True, help="alvos aprovados separados por vírgula")
+    au.add_argument("--perfis", default="nmap-servicos,tls,http,dns",
+                    help="perfis da allowlist separados por vírgula")
+    au.add_argument("--autorizacao-ref", required=True)
+    au.add_argument("--autorizante", required=True)
+    au.add_argument("--escopo", required=True, help="alvos autorizados separados por vírgula")
+    au.add_argument("--aprovar", metavar="NOME", required=True)
+    au.add_argument("--frequencia", default="diaria", choices=["diaria", "semanal"])
+    au.add_argument("--hora", default="03:00")
+    au.add_argument("--dia-semana", default="seg")
+    au.add_argument("--seletor-dkim", default="default")
+    au.add_argument("--executar", action="store_true", help="coleta real; sem a flag é dry-run")
+    au.add_argument("--confirmar-novos", action="store_true",
+                    help="aprova alvo/perfil novo fora do plano/memória (freio humano)")
+    au.add_argument("--globalsoc", metavar="ARQUIVO",
+                    help="export local JSON/CSV do GlobalSOC p/ priorizar junto")
+    au.add_argument("--globalsoc-ao-vivo", action="store_true",
+                    help="consulta a API local do GlobalSOC rodando "
+                         "(offline = declara indisponível, não inventa)")
+    au.add_argument("--globalsoc-url", default="",
+                    help="URL do GlobalSOC (padrão DEXX_GLOBALSOC_URL ou "
+                         "http://127.0.0.1:8000); token só via "
+                         "DEXX_GLOBALSOC_TOKEN")
+    au.add_argument("--logs", metavar="CAMINHOS",
+                    help="logs locais p/ varrer junto (arquivos/pastas "
+                         "separados por vírgula: auth.log, syslog, "
+                         "journal exportado, Windows texto)")
+    au.add_argument("--relatorio", metavar="ARQUIVO",
+                    help="salva o relatório da rodada neste arquivo")
+    au.add_argument("--assinar", action="store_true",
+                    help="assina o relatório com HMAC local (chave em ~/.dexx-agente-soc)")
+    au.add_argument("--sem-voz", action="store_true", help="não fala o resumo, só texto")
+    au.add_argument("--diretorio", default=str(DIR_PADRAO),
+                    help="pasta local de rodadas/memória/chave")
+    lg = sub.add_parser("logs", help="varredura de logs locais: força bruta SSH/RDP, sucesso após falhas, usuário novo, sudo, serviço/porta, erro TLS")
+    lg.add_argument("caminhos", nargs="+",
+                    help="arquivo(s)/pasta(s) de log acessível(is) onde o agente roda")
+    lg.add_argument("--autorizacao-ref", required=True,
+                    help="referência da autorização do dono dos logs")
+    lg.add_argument("--aprovar", metavar="NOME", required=True)
+    lg.add_argument("--limite-falhas", type=int, default=5,
+                    help="falhas na janela p/ alertar força bruta (padrão 5)")
+    lg.add_argument("--janela-minutos", type=int, default=10)
+    gv = sub.add_parser("globalsoc-ao-vivo", help="consulta a API local do GlobalSOC rodando e prioriza CVE (offline declara indisponível)")
+    gv.add_argument("--url", default="",
+                    help="padrão DEXX_GLOBALSOC_URL ou http://127.0.0.1:8000")
+    gv.add_argument("--timeout", type=float, default=5.0)
+    gv.add_argument("--limite", type=int, default=10)
+    na = sub.add_parser("nmap-arquivo", help="parser estruturado de saída nmap já coletada (arquivo local, nenhuma varredura)")
+    na.add_argument("arquivo", help="arquivo com saída -oN do nmap autorizado")
+    va = sub.add_parser("verificar-assinatura", help="verifica relatório assinado (HMAC local)")
+    va.add_argument("arquivo")
+    va.add_argument("--diretorio", default=str(DIR_PADRAO))
     t = sub.add_parser("rastreio", help="rastreio transparente de abertura de e-mail")
     t.add_argument("--registro", default=str(REGISTRO_PADRAO),
         help="arquivo local do registro de rastreio")
@@ -101,7 +176,135 @@ def main(argv=None) -> int:
         except TrackingBlocked as e:
             print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
         return 0
+    if args.cmd == "verificar-assinatura":
+        chave = carregar_ou_criar_chave(
+            Path(args.diretorio) / "chave-assinatura.key")
+        texto = Path(args.arquivo).read_text(encoding="utf-8")
+        r = verificar_relatorio(texto, chave)
+        print(("ASSINATURA VÁLIDA: " if r["valido"] else "INVÁLIDA: ")
+              + r["motivo"])
+        return 0 if r["valido"] else 2
     agent = Orchestrator()
+    if args.cmd == "nmap-arquivo":
+        try:
+            texto = Path(args.arquivo).read_text(encoding="utf-8",
+                                                 errors="replace")
+        except OSError as e:
+            print(f"BLOQUEADO: não li o arquivo: {e}", file=sys.stderr)
+            return 2
+        estruturado = parse_nmap(texto)
+        portas = estruturado["portas_abertas"]
+        risco, motivos, alertas = avaliar_portas(portas)
+        alvo = (estruturado["hosts"][0]["alvo"]
+                if estruturado["hosts"] else "arquivo local")
+        agent.audit.append("nmap_arquivo", {"arquivo": args.arquivo,
+                                            "portas": len(portas),
+                                            "risco": risco})
+        finding = Finding(
+            "offsec", f"Inventário nmap (arquivo local) — {alvo}", risco,
+            motivos + [f"ALERTA {a['nivel']}: {a['mensagem']}"
+                       for a in alertas],
+            {"perfil": "nmap-arquivo", "alvo": alvo, "dry_run": False,
+             "portas": portas, "hosts": estruturado["hosts"],
+             "alertas": alertas},
+            ["Confrontar com o inventário esperado; fechar o desnecessário."])
+        print(agent.report([finding]))
+        return 0
+    if args.cmd == "logs":
+        try:
+            findings = findings_logs(
+                agent, args.caminhos,
+                autorizacao_ref=args.autorizacao_ref,
+                aprovador=args.aprovar,
+                limite_falhas=args.limite_falhas,
+                janela_minutos=args.janela_minutos)
+        except LogsBlocked as e:
+            print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
+        print(agent.report(findings))
+        return 0
+    if args.cmd == "globalsoc-ao-vivo":
+        try:
+            findings = findings_globalsoc_ao_vivo(
+                agent, base_url=args.url or None, timeout=args.timeout,
+                limite=args.limite)
+        except GlobalSocBlocked as e:
+            print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
+        print(agent.report(findings))
+        return 0
+    if args.cmd == "autonomo":
+        plano = PlanoAutonomo(
+            cliente=args.cliente,
+            alvos=[x.strip() for x in args.alvos.split(",") if x.strip()],
+            perfis=[x.strip() for x in args.perfis.split(",") if x.strip()],
+            autorizacao_ref=args.autorizacao_ref,
+            autorizante=args.autorizante,
+            escopo=[x.strip() for x in args.escopo.split(",") if x.strip()],
+            aprovador=args.aprovar, frequencia=args.frequencia,
+            hora=args.hora, dia_semana=args.dia_semana,
+            executar=args.executar, seletor_dkim=args.seletor_dkim,
+            logs=[x.strip() for x in (args.logs or "").split(",")
+                  if x.strip()],
+            globalsoc_ao_vivo=args.globalsoc_ao_vivo,
+            globalsoc_url=args.globalsoc_url)
+        memoria = MemoriaCliente(args.diretorio, args.cliente)
+        try:
+            if args.agendar:
+                print("# cron (Kali/Linux) — cole com: crontab -e")
+                print(gerar_cron(plano))
+                print("\n# systemd --user — salve as units e: "
+                      "systemctl --user enable --now dexx-agente-soc.timer")
+                for nome, conteudo in gerar_systemd(plano).items():
+                    print(f"# --- {nome} ---\n{conteudo}")
+                print("# Windows (Agendador de Tarefas):")
+                print(gerar_schtasks(plano))
+                return 0
+            if args.historico:
+                print(memoria.resumo_texto())
+                return 0
+            if not args.agora:
+                print("Use --agora (rodada de teste), --agendar ou "
+                      "--historico.", file=sys.stderr)
+                return 2
+            registro = RegistroRodadas(Path(args.diretorio) / "rodadas.json")
+            extras = findings_globalsoc(agent, args.globalsoc) \
+                if args.globalsoc else []
+            if plano.logs:
+                extras += findings_logs(
+                    agent, plano.logs,
+                    autorizacao_ref=plano.autorizacao_ref,
+                    aprovador=plano.aprovador)
+            if plano.globalsoc_ao_vivo:
+                extras += findings_globalsoc_ao_vivo(
+                    agent, base_url=plano.globalsoc_url or None)
+            resultado = executar_rodada(
+                agent, plano, registro,
+                confirmar_novos=args.confirmar_novos,
+                memoria=memoria.carregar(), extras=extras)
+            extras = []  # já entraram na rodada (antes/depois)
+            memoria.registrar_plano_e_rodada(plano, resultado["rodada"])
+            texto = relatorio_rodada(agent, resultado, extras=extras)
+            if args.assinar:
+                chave = carregar_ou_criar_chave(
+                    Path(args.diretorio) / "chave-assinatura.key")
+                texto = assinar_relatorio(texto, chave)
+            print(texto)
+            if args.relatorio:
+                Path(args.relatorio).write_text(texto, encoding="utf-8")
+                print(f"Relatório salvo em {args.relatorio}"
+                      + (" (assinado)" if args.assinar else ""))
+            resumo = resumo_rodada(resultado)
+            if args.sem_voz:
+                print(f"Resumo: {resumo}")
+            else:
+                voz = falar(resumo)
+                print(f"Resumo {'falado' if voz.get('falado') else 'em texto'} "
+                      f"[{voz['metodo']}]: {resumo}")
+                if voz.get("erro"):
+                    print(f"Erro de voz: {voz['erro']}", file=sys.stderr)
+            return 0
+        except (AutonomoBlocked, OffSecBlocked, GlobalSocBlocked,
+                LogsBlocked) as e:
+            print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
     findings = []
     if args.cmd == "demo":
         r = agent.analyze_message(
@@ -160,7 +363,18 @@ def main(argv=None) -> int:
         except OffSecBlocked as e:
             print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
     elif args.cmd == "voz":
-        frase = ouvir(args.frase)
+        try:
+            if args.microfone:
+                destino = str(DIR_PADRAO / "comando-voz.wav")
+                DIR_PADRAO.mkdir(parents=True, exist_ok=True)
+                frase = transcrever_audio(
+                    gravar_microfone(args.microfone, destino))
+            elif args.audio:
+                frase = transcrever_audio(args.audio)
+            else:
+                frase = ouvir(args.frase)
+        except VozBlocked as e:
+            print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
         try:
             plano = parse_frase(frase)
         except VozBlocked as e:

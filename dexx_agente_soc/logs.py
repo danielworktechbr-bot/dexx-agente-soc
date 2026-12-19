@@ -1,0 +1,488 @@
+"""Ingestão/varredura de logs LOCAIS com detecção explicável em pt-BR.
+
+Lê arquivo/pasta acessível onde o agente roda: auth.log/syslog,
+journal exportado (`journalctl -o export` ou `-o short-iso`),
+Windows Security exportado em texto (`wevtutil qe Security /f:text`
+ou Visualizador de Eventos > Salvar como texto) e .gz rotacionado.
+Nenhuma rede, nenhum comando externo: só leitura do que o operador
+apontou, com autorização/aprovador registrados na auditoria hash-chain.
+
+Detecta: força bruta SSH/RDP (falhas agrupadas por origem/usuário em
+janela), login com sucesso após falhas da mesma origem, usuário novo,
+sudo (uso, shell root, fora do sudoers), serviço/porta escutando novo
+no log e erro TLS/certificado. Cada alerta traz severidade, evidência
+(linhas de exemplo truncadas e com segredo mascarado) e ação.
+
+Limites honestos: só enxerga log onde o agente roda ou arquivo que o
+operador entregar; não coleta de outra máquina sozinho, não lê .evtx
+binário (exporte em texto), e ausência de alerta NÃO prova ausência
+de ataque (log pode ter sido apagado/rotacionado antes).
+"""
+from __future__ import annotations
+import gzip, hashlib, re
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from .tools import Finding
+from .nmap_parser import _SENSIVEIS
+
+MAX_ARQUIVOS = 20
+MAX_LINHAS_POR_ARQUIVO = 200_000
+MAX_BYTES_POR_ARQUIVO = 32 * 1024 * 1024
+_EXT_LOG = {".log", ".txt", ".gz", ""}
+
+
+class LogsBlocked(Exception):
+    """Fonte de log ausente/ilegível — nada é inventado para compensar."""
+
+
+def _mascarar(linha: str) -> str:
+    linha = re.sub(r"(?i)(password|senha|token|secret|authorization)"
+                   r"(\s*[:=]\s*)\S+", r"\1\2[mascarado]", linha)
+    linha = re.sub(r"(?i)(bearer)\s+\S+", r"\1 [mascarado]", linha)
+    return linha.strip()[:240]
+
+
+def _arquivos_de(caminhos) -> tuple[list[Path], list[str]]:
+    arquivos, ignorados = [], []
+    for bruto in caminhos:
+        p = Path(bruto).expanduser()
+        if not p.exists():
+            raise LogsBlocked(f"log não encontrado: {p}")
+        if p.is_dir():
+            filhos = sorted(f for f in p.iterdir() if f.is_file())
+            uteis = [f for f in filhos
+                     if f.suffix.lower() in _EXT_LOG
+                     or re.search(r"(auth|syslog|secure|messages|journal|"
+                                  r"security)", f.name, re.I)]
+            ignorados += [str(f) for f in filhos if f not in uteis]
+            arquivos += uteis
+        else:
+            arquivos.append(p)
+    if len(arquivos) > MAX_ARQUIVOS:
+        ignorados += [str(f) for f in arquivos[MAX_ARQUIVOS:]]
+        arquivos = arquivos[:MAX_ARQUIVOS]
+    if not arquivos:
+        raise LogsBlocked("nenhum arquivo de log utilizável nos caminhos "
+                          "apontados")
+    return arquivos, ignorados
+
+
+def _ler_linhas(p: Path) -> tuple[list[str], dict]:
+    try:
+        if p.suffix.lower() == ".gz":
+            with gzip.open(p, "rb") as f:
+                bruto = f.read(MAX_BYTES_POR_ARQUIVO + 1)
+        else:
+            with open(p, "rb") as f:
+                bruto = f.read(MAX_BYTES_POR_ARQUIVO + 1)
+    except OSError as e:
+        raise LogsBlocked(f"não li o log {p}: {e}")
+    truncado_bytes = len(bruto) > MAX_BYTES_POR_ARQUIVO
+    bruto = bruto[:MAX_BYTES_POR_ARQUIVO]
+    texto = bruto.decode("utf-8", errors="replace")
+    linhas = texto.splitlines()
+    truncado_linhas = len(linhas) > MAX_LINHAS_POR_ARQUIVO
+    if truncado_linhas:
+        linhas = linhas[-MAX_LINHAS_POR_ARQUIVO:]  # fica com o mais recente
+    meta = {"arquivo": str(p),
+            "sha256": hashlib.sha256(bruto).hexdigest(),
+            "linhas_lidas": len(linhas),
+            "truncado": bool(truncado_bytes or truncado_linhas)}
+    return linhas, meta
+
+
+# --- normalização: journal export e Windows texto viram linhas comuns ---
+def _normalizar(linhas: list[str], fonte: str) -> list[dict]:
+    """Retorna eventos {ts|None, texto, fonte, ordem}."""
+    eventos, bloco_journal, bloco_win = [], {}, None
+
+    def fechar_journal():
+        if bloco_journal.get("MESSAGE"):
+            ts = None
+            bruto = bloco_journal.get("__REALTIME_TIMESTAMP", "")
+            if bruto.isdigit():
+                ts = datetime.fromtimestamp(int(bruto) / 1e6,
+                                            tz=timezone.utc)
+            eventos.append({"ts": ts, "texto": bloco_journal["MESSAGE"],
+                            "fonte": fonte, "ordem": len(eventos)})
+
+    def fechar_win():
+        if bloco_win and bloco_win.get("event_id"):
+            campos = " ".join(f"{k}={v}" for k, v in bloco_win.items())
+            eventos.append({"ts": bloco_win.get("_ts"),
+                            "texto": f"windows {campos}",
+                            "fonte": fonte, "ordem": len(eventos)})
+
+    for linha in linhas:
+        m = re.match(r"^([A-Z_]+)=(.*)$", linha)
+        if m and m.group(1) in ("MESSAGE", "__REALTIME_TIMESTAMP",
+                                "_SYSTEMD_UNIT", "_HOSTNAME", "PRIORITY"):
+            bloco_journal[m.group(1)] = m.group(2)
+            continue
+        if not linha.strip() and bloco_journal:
+            fechar_journal(); bloco_journal = {}
+            continue
+        m_id = re.search(r"Event ID:\s*(\d+)", linha)
+        if m_id:
+            fechar_win()
+            bloco_win = {"event_id": m_id.group(1)}
+            continue
+        if bloco_win is not None:
+            m_campo = re.match(r"\s*(Account Name|Source Network Address|"
+                               r"IpAddress|Logon Type|Target Account Name|"
+                               r"Service Name|Service File Name|Date):\s*(.+)",
+                               linha)
+            if m_campo:
+                chave = {"Account Name": "usuario",
+                         "Target Account Name": "usuario_alvo",
+                         "Source Network Address": "ip",
+                         "IpAddress": "ip", "Logon Type": "tipo_logon",
+                         "Service Name": "servico",
+                         "Service File Name": "arquivo_servico"}.get(
+                             m_campo.group(1))
+                if chave and m_campo.group(2).strip() not in ("-", ""):
+                    bloco_win.setdefault(chave, m_campo.group(2).strip())
+                continue
+            if re.match(r"^(Event\[\d+\]|Log Name:|Source:|Computer:)",
+                        linha):
+                continue
+        eventos.append({"ts": _parse_ts(linha), "texto": linha,
+                        "fonte": fonte, "ordem": len(eventos)})
+    fechar_journal(); fechar_win()
+    return eventos
+
+
+_MESES = {m: i + 1 for i, m in enumerate(
+    ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"])}
+
+
+def _parse_ts(linha: str):
+    m = re.search(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})", linha)
+    if m:
+        try:
+            return datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}") \
+                .replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    m = re.match(r"([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})",
+                 linha)
+    if m and m.group(1) in _MESES:
+        # syslog clássico não traz ano: usa o ano corrente e o relatório
+        # declara isso; a janela de minutos continua válida no mesmo dia.
+        agora = datetime.now(timezone.utc)
+        try:
+            return datetime(agora.year, _MESES[m.group(1)], int(m.group(2)),
+                            int(m.group(3)), int(m.group(4)),
+                            int(m.group(5)), tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+# --- padrões de detecção -------------------------------------------------
+_IP = r"(\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]{4,})"
+_RE_FALHA_SSH = re.compile(
+    r"(Failed (?:password|publickey) for (?:invalid user )?(\S+) from "
+    + _IP + r"|Invalid user (\S+) from " + _IP +
+    r"|authentication failure;.*rhost=" + _IP + r"(?:.*user=(\S+))?)")
+_RE_SUCESSO_SSH = re.compile(
+    r"Accepted (?:password|publickey) for (\S+) from " + _IP)
+_RE_WIN = re.compile(r"^windows event_id=(\d+)(.*)$")
+_RE_USUARIO_NOVO = re.compile(
+    r"(useradd\[\d+\]: new user: name=([\w.-]+)|"
+    r"adduser\[\d+\]: (?:New user|Adding new user) [`']?([\w.-]+)|"
+    r"new user: name=([\w.-]+))")
+_RE_SUDO = re.compile(r"sudo(?:\[\d+\])?:\s+(\S+)\s+:.*COMMAND=(.+)$")
+_RE_SUDO_NEGADO = re.compile(
+    r"sudo(?:\[\d+\])?:\s+(\S+)\s+:.*(NOT in sudoers|"
+    r"authentication failure|incorrect password)")
+_RE_ESCUTANDO = re.compile(
+    r"((?:Server )?listening on (?:\S+ )?port (\d{1,5})|"
+    r"Listening on .*[: ](\d{1,5})\b|"
+    r"Started ([\w@.-]+\.service)|"
+    r"systemd\[\d+\]: Started (.+?)(?:\.|\s*$))", re.I)
+_RE_TLS = re.compile(
+    r"((?:ssl|tls)[^\n]{0,60}(?:handshake (?:failed|failure|error)|"
+    r"error|alert|certificate (?:expired|verify failed|has expired))|"
+    r"certificate has expired|SSL_accept error|"
+    r"schannel[^\n]{0,40}(?:error|fatal alert))", re.I)
+
+
+def _severidade(risco: int) -> str:
+    return ("CRÍTICO" if risco >= 85 else "ALTO" if risco >= 70 else
+            "ATENÇÃO" if risco >= 40 else "INFO")
+
+
+def _alerta(titulo, risco, motivos, evidencia, acoes) -> Finding:
+    sev = _severidade(risco)
+    return Finding("logs", f"[{sev}] {titulo}", risco, motivos,
+                   {**evidencia, "severidade": sev, "perfil": "logs",
+                    "alvo": evidencia.get("fonte", "log local"),
+                    "dry_run": False}, acoes)
+
+
+def _janela_maxima(eventos, janela_min: int) -> int:
+    """Maior nº de eventos dentro da janela (sem ts: total, declarado)."""
+    com_ts = sorted(e["ts"] for e in eventos if e["ts"])
+    if len(com_ts) < 2:
+        return len(eventos)
+    melhor, i = 1, 0
+    for j, ts in enumerate(com_ts):
+        while ts - com_ts[i] > timedelta(minutes=janela_min):
+            i += 1
+        melhor = max(melhor, j - i + 1)
+    return melhor
+
+
+def analisar_eventos(eventos, limite_falhas: int = 5,
+                     janela_minutos: int = 10) -> list[Finding]:
+    falhas = defaultdict(list)    # (serviço, ip, usuário) -> eventos
+    sucessos = []
+    achados: list[Finding] = []
+    tls_eventos, escutando = [], {}
+    sudos, sudos_negados, servicos_iniciados = {}, {}, {}
+
+    for e in eventos:
+        texto = e["texto"]
+        m = _RE_FALHA_SSH.search(texto)
+        if m:
+            usuario = m.group(2) or m.group(4) or m.group(7) or "?"
+            ip = m.group(3) or m.group(5) or m.group(6) or "?"
+            falhas[("SSH", ip, usuario)].append(e)
+            continue
+        m = _RE_SUCESSO_SSH.search(texto)
+        if m:
+            sucessos.append(("SSH", m.group(2), m.group(1), e))
+            continue
+        m = _RE_WIN.match(texto)
+        if m:
+            eid, resto = m.group(1), m.group(2)
+            campo = dict(re.findall(r"(\w+)=(\S+)", resto))
+            usuario = campo.get("usuario", "?")
+            ip = campo.get("ip", "?")
+            tipo = campo.get("tipo_logon", "")
+            servico = "RDP" if tipo == "10" else "Windows"
+            if eid == "4625":
+                falhas[(servico, ip, usuario)].append(e)
+            elif eid == "4624" and tipo in ("2", "3", "10", ""):
+                sucessos.append((servico, ip, usuario, e))
+            elif eid == "4720":
+                alvo = campo.get("usuario_alvo", usuario)
+                achados.append(_alerta(
+                    f"Usuário novo criado no Windows: {alvo}", 65,
+                    ["Evento 4720 (conta de usuário criada) no log "
+                     "exportado. Criação fora de processo conhecido é "
+                     "persistência clássica."],
+                    {"fonte": e["fonte"], "usuario": alvo,
+                     "exemplos": [_mascarar(texto)]},
+                    ["Confirmar quem criou e por quê; se não reconhecer, "
+                     "desativar a conta e trocar senhas de admin."]))
+            elif eid == "7045":
+                serv = campo.get("servico", "?")
+                achados.append(_alerta(
+                    f"Serviço novo instalado no Windows: {serv}", 70,
+                    ["Evento 7045 (serviço instalado). Serviço novo fora "
+                     "de instalação conhecida pode ser persistência."],
+                    {"fonte": e["fonte"], "servico": serv,
+                     "exemplos": [_mascarar(texto)]},
+                    ["Confrontar com o que foi instalado; serviço "
+                     "desconhecido = investigar binário e origem."]))
+            continue
+        m = _RE_USUARIO_NOVO.search(texto)
+        if m:
+            usuario = m.group(2) or m.group(3) or m.group(4)
+            uid0 = bool(re.search(r"UID=0\b|uid=0\b", texto))
+            achados.append(_alerta(
+                f"Usuário novo criado: {usuario}", 90 if uid0 else 65,
+                ["Criação de conta registrada no log"
+                 + (" com UID=0 (equivalente a root) — crítico."
+                    if uid0 else ". Fora de processo conhecido, é "
+                    "persistência clássica.")],
+                {"fonte": e["fonte"], "usuario": usuario,
+                 "exemplos": [_mascarar(texto)]},
+                ["Confirmar quem criou e por quê; se não reconhecer, "
+                 "travar a conta (usermod -L) e auditar sudoers."]))
+            continue
+        m = _RE_SUDO_NEGADO.search(texto)
+        if m:
+            sudos_negados.setdefault(m.group(1), []).append(e)
+            continue
+        m = _RE_SUDO.search(texto)
+        if m:
+            sudos.setdefault((m.group(1), m.group(2).strip()),
+                             []).append(e)
+            continue
+        m = _RE_ESCUTANDO.search(texto)
+        if m:
+            porta = m.group(2) or m.group(3)
+            servico = m.group(4) or m.group(5)
+            chave = (e["fonte"], porta or servico)
+            escutando.setdefault(chave, (porta, servico, e))
+            continue
+        if _RE_TLS.search(texto):
+            tls_eventos.append(e)
+
+    # força bruta: falhas agrupadas por serviço/origem/usuário
+    for (servico, ip, usuario), evs in sorted(
+            falhas.items(), key=lambda kv: -len(kv[1])):
+        na_janela = _janela_maxima(evs, janela_minutos)
+        com_ts = sum(1 for e in evs if e["ts"])
+        if na_janela < limite_falhas and len(evs) < limite_falhas:
+            continue
+        base = max(na_janela, min(len(evs), limite_falhas))
+        risco = 90 if base >= 50 else 78 if base >= 10 else 58
+        janela_txt = (f"{na_janela} falhas em até {janela_minutos} min"
+                      if com_ts >= 2 else
+                      f"{len(evs)} falhas no arquivo (sem timestamp "
+                      "legível p/ janela)")
+        achados.append(_alerta(
+            f"Força bruta {servico} de {ip} contra '{usuario}'", risco,
+            [f"{len(evs)} login(s) falho(s) {servico} da origem {ip} "
+             f"para o usuário '{usuario}' ({janela_txt}). Padrão de "
+             "tentativa automatizada de senha."],
+            {"fonte": evs[0]["fonte"], "servico": servico, "ip": ip,
+             "usuario": usuario, "falhas_total": len(evs),
+             "falhas_na_janela": na_janela,
+             "exemplos": [_mascarar(e["texto"]) for e in evs[:3]]},
+            [f"Bloquear {ip} no firewall/fail2ban e confirmar se o "
+             f"{servico} precisa estar exposto.",
+             "Exigir chave/MFA e desativar login por senha onde der.",
+             "Conferir se houve sucesso depois (alerta próprio abaixo)."]))
+
+    # sucesso após falhas da mesma origem/usuário
+    for servico, ip, usuario, e in sucessos:
+        anteriores = [f for (s, i, u), evs in falhas.items()
+                      if i == ip and u == usuario for f in evs
+                      if (f["ts"] and e["ts"] and f["ts"] <= e["ts"])
+                      or (not (f["ts"] and e["ts"])
+                          and f["fonte"] == e["fonte"]
+                          and f["ordem"] < e["ordem"])]
+        if len(anteriores) >= 3:
+            achados.append(_alerta(
+                f"Login {servico} com SUCESSO após falhas: '{usuario}' "
+                f"de {ip}", 88,
+                [f"{len(anteriores)} falha(s) da mesma origem/usuário "
+                 "antes deste sucesso. Pode ser o dono acertando a "
+                 "senha — ou a força bruta que funcionou. Tratar como "
+                 "suspeito até confirmar."],
+                {"fonte": e["fonte"], "servico": servico, "ip": ip,
+                 "usuario": usuario,
+                 "falhas_antes": len(anteriores),
+                 "exemplos": [_mascarar(e["texto"])]},
+                ["Confirmar com o dono AGORA; se não foi ele, trocar a "
+                 "senha, revogar sessões/chaves e isolar a máquina."]))
+
+    for (fonte, _), (porta, servico, e) in sorted(escutando.items()):
+        if porta:
+            risco_base, sinal, acao = _SENSIVEIS.get(
+                int(porta), (45, "Porta escutando registrada no log",
+                             "Confirmar se o serviço é esperado e se "
+                             "precisa estar acessível na rede"))
+            achados.append(_alerta(
+                f"Serviço escutando na porta {porta} (log)",
+                max(risco_base, 45),
+                [f"O log registra serviço escutando na porta {porta}. "
+                 f"{sinal}."],
+                {"fonte": fonte, "porta": int(porta),
+                 "exemplos": [_mascarar(e["texto"])]}, [acao + "."]))
+        elif servico:
+            servicos_iniciados.setdefault(servico, e)
+    if servicos_iniciados:
+        nomes = sorted(servicos_iniciados)
+        achados.append(_alerta(
+            f"Serviços iniciados no log ({len(nomes)})", 45,
+            ["Serviço iniciado registrado no log: "
+             + ", ".join(nomes[:15])
+             + (f" e mais {len(nomes) - 15}." if len(nomes) > 15 else ".")
+             + " Sem linha de base anterior, 'novo' = visto nesta "
+             "varredura; na rodada autônoma o antes/depois separa o "
+             "que realmente apareceu."],
+            {"fonte": servicos_iniciados[nomes[0]]["fonte"],
+             "servicos": nomes[:30]},
+            ["Confrontar com o inventário esperado de serviços."]))
+
+    for usuario, evs in sorted(sudos_negados.items()):
+        achados.append(_alerta(
+            f"Sudo negado para {usuario} ({len(evs)}x)", 65,
+            ["Tentativa(s) de sudo sem permissão ou com senha errada "
+             "registrada(s) no log."],
+            {"fonte": evs[0]["fonte"], "usuario": usuario,
+             "total": len(evs),
+             "exemplos": [_mascarar(e["texto"]) for e in evs[:3]]},
+            ["Confirmar se foi o próprio usuário; se não, tratar "
+             "como tentativa de escalação."]))
+    for (usuario, comando), evs in sorted(sudos.items()):
+        shell_root = bool(re.search(
+            r"(?:^|/)(?:bash|sh|zsh|fish)\b|su\s+-?\s*$", comando))
+        achados.append(_alerta(
+            f"Sudo por {usuario} ({len(evs)}x): {comando[:60]}",
+            60 if shell_root else 40,
+            ["Comando executado com privilégio via sudo"
+             + (" abrindo shell — o que vem depois some do log de "
+                "comandos." if shell_root else ".")],
+            {"fonte": evs[0]["fonte"], "usuario": usuario,
+             "comando": comando[:160], "total": len(evs),
+             "exemplos": [_mascarar(e["texto"]) for e in evs[:3]]},
+            ["Confrontar com manutenção conhecida; sudo fora de "
+             "janela/usuário esperado = investigar."]))
+    if tls_eventos:
+        expirado = any("expired" in e["texto"].lower()
+                       for e in tls_eventos)
+        achados.append(_alerta(
+            f"Erros TLS/certificado no log ({len(tls_eventos)})",
+            65 if expirado else 50,
+            [f"{len(tls_eventos)} erro(s) de TLS/handshake"
+             + (" incluindo certificado EXPIRADO" if expirado else "")
+             + ". Pode ser cliente antigo, varredura, MITM ou "
+             "certificado vencido derrubando serviço."],
+            {"fonte": tls_eventos[0]["fonte"],
+             "total": len(tls_eventos),
+             "exemplos": [_mascarar(e["texto"])
+                          for e in tls_eventos[:3]]},
+            ["Renovar certificado vencido; investigar origem se o "
+             "erro for de handshake repetido do mesmo IP."]))
+
+    return sorted(achados, key=lambda f: -f.risk)
+
+
+def findings_logs(agent, caminhos, autorizacao_ref: str = "",
+                  aprovador: str = "", limite_falhas: int = 5,
+                  janela_minutos: int = 10) -> list[Finding]:
+    """Varre logs locais apontados pelo operador. Auditoria hash-chain
+    registra fontes (SHA-256), linhas, autorização e aprovador — nunca
+    o conteúdo inteiro do log."""
+    arquivos, ignorados = _arquivos_de(caminhos)
+    eventos, fontes = [], []
+    for p in arquivos:
+        linhas, meta = _ler_linhas(p)
+        fontes.append(meta)
+        eventos += _normalizar(linhas, str(p))
+    achados = analisar_eventos(eventos, limite_falhas, janela_minutos)
+    agent.audit.append("logs_varredura", {
+        "fontes": fontes, "ignorados": ignorados[:20],
+        "eventos": len(eventos), "alertas": len(achados),
+        "risco_max": max((f.risk for f in achados), default=0),
+        "autorizacao_ref": autorizacao_ref, "aprovador": aprovador,
+        "limite_falhas": limite_falhas, "janela_minutos": janela_minutos})
+    resumo = Finding(
+        "logs",
+        f"Varredura de logs locais — {len(achados)} alerta(s) em "
+        f"{len(eventos)} evento(s)",
+        max((f.risk for f in achados), default=0),
+        [f"Fontes lidas: {', '.join(f['arquivo'] for f in fontes)}.",
+         "Só log onde o agente roda ou arquivo entregue pelo operador; "
+         "ausência de alerta não prova ausência de ataque (log pode "
+         "ter rotacionado/apagado)."]
+        + ([f"{len(ignorados)} arquivo(s) ignorado(s) na pasta/limite "
+            f"de {MAX_ARQUIVOS}." ] if ignorados else [])
+        + ([f"Fonte truncada no limite de leitura: {f['arquivo']} "
+            "(ficou o trecho mais recente)."
+            for f in fontes if f["truncado"]]),
+        {"perfil": "logs", "alvo": fontes[0]["arquivo"],
+         "fontes": fontes, "eventos": len(eventos),
+         "total_alertas": len(achados), "dry_run": False},
+        ["Tratar alertas ALTO/CRÍTICO primeiro; repetir na rodada "
+         "autônoma para antes/depois."])
+    return [resumo] + achados

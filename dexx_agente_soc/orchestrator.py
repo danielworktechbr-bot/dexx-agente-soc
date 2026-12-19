@@ -12,6 +12,7 @@ from .guard import scan_external
 from .tools import TOOLS, Finding, verificador, threat_intel, hunt_plan
 from .offsec import OffSecAgent, Authorization
 from .webchecks import WebAgent
+from .nmap_parser import tabela_portas_markdown
 
 class ApprovalRequired(Exception):
     pass
@@ -101,7 +102,11 @@ class Orchestrator:
         for f in sorted(findings, key=lambda x: -x.risk):
             lines += [f"## {f.title} — risco {f.risk}/100 (ferramenta: {f.tool})", ""]
             lines += [f"- {r}" for r in f.reasons]
-            lines += ["", "**Evidência:**"] + [f"- {k}: {v}" for k, v in f.evidence.items()]
+            if f.evidence.get("portas") is not None and not f.evidence.get("dry_run", True):
+                lines += ["", "**Portas/serviços (parser estruturado):**", "",
+                          tabela_portas_markdown(f.evidence["portas"])]
+            lines += ["", "**Evidência:**"] + [f"- {k}: {v}" for k, v in f.evidence.items()
+                                              if k not in ("portas", "hosts", "alertas")]
             if f.next_steps:
                 lines += ["", "**Próximos passos:**"] + [f"- {s}" for s in f.next_steps]
             lines.append("")

@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from .tools import Finding
+from .nmap_parser import parse_nmap, avaliar_portas
 
 # Allowlist: perfil -> argv fixo (sem shell). "{alvo}" é o único ponto variável,
 # validado e conferido contra o escopo da autorização antes de qualquer uso.
@@ -105,6 +106,8 @@ class ScanPlan:
     executado: bool = False
     saida_resumo: list[str] = field(default_factory=list)
     codigo_saida: int | None = None
+    portas: list[dict] = field(default_factory=list)  # inventário estruturado
+    hosts: list[dict] = field(default_factory=list)
 
 
 class OffSecAgent:
@@ -187,8 +190,14 @@ class OffSecAgent:
         saida = getattr(proc, "stdout", "") or ""
         plano.executado = True
         plano.codigo_saida = getattr(proc, "returncode", None)
-        plano.saida_resumo = [l for l in saida.splitlines()
-                              if "/tcp" in l and "open" in l][:50]
+        estruturado = parse_nmap(saida)
+        plano.portas = estruturado["portas_abertas"][:100]
+        plano.hosts = estruturado["hosts"]
+        plano.saida_resumo = [
+            f"{x['porta']}/{x['protocolo']} open {x['servico']}"
+            + (f" {x['versao']}" if x["versao"] else "")
+            + f" (risco {x['risco']}/100)" for x in plano.portas][:50]
+        risco, motivos, alertas = avaliar_portas(plano.portas)
         self.audit.append("offsec_run",
                           {"perfil": plano.perfil, "alvo": plano.alvo,
                            "comando": plano.comando,
@@ -197,20 +206,26 @@ class OffSecAgent:
                            "codigo_saida": plano.codigo_saida,
                            "saida_sha256": hashlib.sha256(
                                saida.encode()).hexdigest(),
-                           "portas_abertas": plano.saida_resumo})
+                           "portas_abertas": plano.saida_resumo,
+                           "portas_estruturadas": plano.portas,
+                           "risco": risco,
+                           "alertas": [a["mensagem"] for a in alertas]})
         return Finding(
-            "offsec", f"Varredura autorizada — {plano.alvo}",
-            50 if plano.saida_resumo else 10,
-            [f"{len(plano.saida_resumo)} porta(s) TCP aberta(s) no escopo "
-             "autorizado (coleta defensiva, sem exploração)."]
-            + plano.saida_resumo,
+            "offsec", f"Varredura autorizada — {plano.alvo}", risco,
+            [f"{len(plano.portas)} porta(s) aberta(s) no escopo autorizado "
+             "(coleta defensiva, sem exploração)."] + motivos
+            + [f"ALERTA {a['nivel']}: {a['mensagem']}" for a in alertas],
             {"perfil": plano.perfil, "alvo": plano.alvo,
              "comando": plano.comando, "dry_run": False,
              "autorizacao_ref": plano.autorizacao_ref,
-             "codigo_saida": plano.codigo_saida},
+             "codigo_saida": plano.codigo_saida,
+             "portas": plano.portas, "hosts": plano.hosts,
+             "alertas": alertas},
             ["Confrontar portas/serviços com o inventário esperado.",
-             "Fechar ou proteger o que não deveria estar exposto.",
-             "Repetir após correção, dentro de nova janela autorizada."])
+             "Fechar ou proteger o que não deveria estar exposto "
+             "(priorizar alertas de porta sensível).",
+             "Repetir após correção, dentro de nova janela autorizada "
+             "— o antes/depois mostra o que fechou."])
 
 def autorizacao_janela_automatica(referencia: str, autorizante: str,
                                   escopo: list[str],

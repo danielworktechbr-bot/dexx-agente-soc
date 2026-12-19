@@ -106,17 +106,77 @@ def ouvir(frase: str | None = None, input_fn=input) -> str:
         return frase.strip()
     return input_fn("Fale ou digite o comando (ex.: iniciar varredura no 192.168.1.5): ").strip()
 
-def transcrever_audio(caminho: str) -> str:
-    """Interface pronta p/ reconhecimento LOCAL opcional (Vosk). Sem API paga."""
-    try:
-        import vosk  # noqa: F401  (opcional, instalado pelo usuário)
-    except ImportError:
-        raise VozBlocked(
-            "reconhecimento de áudio local não instalado (Vosk opcional); "
-            "use a entrada de texto/ditado do sistema — nenhuma API paga é exigida")
+def transcrever_audio(caminho: str, vosk_module=None, which=shutil.which,
+                      runner=None, modelo: str | None = None) -> str:
+    """Reconhecimento LOCAL opcional: Vosk (modelo pt-BR local) ou Whisper
+    local instalado pelo usuário. Sem nenhum dos dois, bloqueia com o
+    fallback texto — nenhuma API paga é exigida nem chamada."""
+    modelo = modelo or os.environ.get("DEXX_VOSK_MODELO")
+    if vosk_module is None:
+        try:
+            import vosk as vosk_module  # opcional, instalado pelo usuário
+        except ImportError:
+            vosk_module = None
+    if vosk_module is not None and modelo:
+        import json as _json, wave
+        rec = vosk_module.KaldiRecognizer(vosk_module.Model(modelo), 16000)
+        partes = []
+        with wave.open(caminho, "rb") as wf:
+            if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+                raise VozBlocked("áudio deve ser WAV mono 16-bit para o Vosk")
+            while True:
+                dados = wf.readframes(4000)
+                if not dados:
+                    break
+                if rec.AcceptWaveform(dados):
+                    partes.append(_json.loads(rec.Result()).get("text", ""))
+        partes.append(_json.loads(rec.FinalResult()).get("text", ""))
+        texto = " ".join(p for p in partes if p).strip()
+        if not texto:
+            raise VozBlocked("Vosk não reconheceu fala no áudio — "
+                             "fallback: digite/dite o comando")
+        return texto
+    if which("whisper"):
+        run = runner or (lambda argv: subprocess.run(
+            argv, capture_output=True, text=True, timeout=300, shell=False))
+        proc = run(["whisper", caminho, "--language", "pt",
+                    "--output_format", "txt", "--fp16", "False"])
+        texto = (getattr(proc, "stdout", "") or "").strip()
+        if getattr(proc, "returncode", 0) == 0 and texto:
+            return texto.splitlines()[-1].strip()
+        raise VozBlocked("Whisper local falhou/sem texto — "
+                         "fallback: digite/dite o comando")
     raise VozBlocked(
-        "Vosk presente, mas modelo local não configurado "
-        "(defina o modelo pt-BR local); entrada de texto continua disponível")
+        "reconhecimento local não disponível (instale Vosk + modelo pt-BR "
+        "local com DEXX_VOSK_MODELO, ou Whisper local); fallback: entrada "
+        "de texto/ditado do sistema — nenhuma API paga é exigida")
+
+
+def gravar_microfone(segundos: float, destino: str,
+                     sounddevice_module=None) -> str:
+    """Grava do microfone direto (opcional, sounddevice local) p/ WAV.
+
+    Sem a biblioteca/microfone, bloqueia honestamente e o fallback texto
+    continua. Nada é enviado para fora da máquina.
+    """
+    if segundos <= 0 or segundos > 60:
+        raise VozBlocked("gravação deve ter entre 1 e 60 segundos")
+    if sounddevice_module is None:
+        try:
+            import sounddevice as sounddevice_module  # opcional local
+        except ImportError:
+            raise VozBlocked(
+                "microfone direto requer sounddevice local opcional; "
+                "fallback: digite/dite o comando ou passe --audio arquivo.wav")
+    import wave
+    taxa = 16000
+    audio = sounddevice_module.rec(int(segundos * taxa), samplerate=taxa,
+                                   channels=1, dtype="int16")
+    sounddevice_module.wait()
+    with wave.open(destino, "wb") as wf:
+        wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(taxa)
+        wf.writeframes(audio.tobytes())
+    return destino
 
 def executar_frase(agent, frase: str, autorizacao, aprovador: str | None,
                    confirmar=False, executar: bool = False, runner=None,
