@@ -37,6 +37,10 @@ memória mínima e auditoria hash-chain de tudo que foi feito.
 9. **Catálogo governado de ferramentas Kali** — inventário local por
    categoria (descoberta a forense/relatorio), só presença no PATH +
    versão por argv fixo seguro; nada executa contra alvo (0.5.0).
+10. **Dashboard SOC visual** — central local com risco, alertas,
+    acessos linha a linha, SIEM/EDR, catálogo, antes/depois e
+    **todos os comandos em cards copy-paste**; snapshot HTML ou
+    servidor só localhost ao vivo (0.5.0).
 
 ## O que ele faz (SOC defensivo)
 
@@ -347,6 +351,44 @@ instalada ≠ uso autorizado. Forense só sobre cópia/imagem
 autorizada, com hash antes/depois e **cadeia de custódia**; nunca
 alterar o original. Versão ausente/erro é declarada, nunca inventada.
 
+## Dashboard SOC visual (0.5.0)
+
+Central de monitoramento em HTML autocontido (CSS inline, **zero
+CDN/recurso externo**, dado de log/export escapado, segredo em
+caminho/query mascarado): medidor de risco, alertas por severidade,
+acessos web linha a linha (hora/IP/método/página/status), achados de
+logs e SIEM/EDR, resumo do catálogo Kali por categoria,
+antes/depois da última rodada autônoma (quando houver — sem rodada,
+declara a ausência) e **todos os 19 comandos do agente como cards**
+com copy-paste, governança e limite de cada um.
+
+```bash
+# Snapshot estático (sem fontes apontadas usa os exemplos
+# sintéticos do repositório, rotulados na tela):
+python3 -m dexx_agente_soc dashboard --saida dashboard.html \
+  --autorizacao-ref LAB-PROPRIO --aprovar "Daniel Medeiros"
+
+# Fontes reais autorizadas:
+python3 -m dexx_agente_soc dashboard \
+  --logs /var/log/nginx/access.log,/var/log/auth.log \
+  --siem-edr export-wazuh.jsonl \
+  --autorizacao-ref "OS-001" --aprovar "Daniel Medeiros"
+
+# Ao vivo: servidor só localhost, relê as fontes a cada refresh
+python3 -m dexx_agente_soc dashboard --servir 8765 \
+  --logs /var/log/nginx/access.log \
+  --autorizacao-ref "OS-001" --aprovar "Daniel Medeiros"
+# abra http://127.0.0.1:8765/ no navegador da própria máquina
+```
+
+Governança igual a `logs`/`siem-edr`: autorização + aprovador
+obrigatórios, registrados na auditoria hash-chain (contagens, nunca
+conteúdo inteiro). Limites honestos: snapshot é estático; o servidor
+escuta **só em localhost** (host externo é recusado) e **não tem
+autenticação além do bind local** — quem acessa a máquina/sessão
+local vê o dashboard, então não exponha a porta. Lê só os arquivos
+apontados; ausência de alerta não prova ausência de ataque.
+
 ## O que ele NÃO faz
 
 - Não escaneia sistema sem autorização escrita do dono, escopo definido,
@@ -390,7 +432,7 @@ Requer Python 3.10+. Nenhuma dependência externa, nenhuma chave de API.
 python3 -m pytest tests/ -q
 ```
 
-117 testes: heurísticas do Verificador, priorização KEV, bloqueio sem
+151 testes: heurísticas do Verificador, priorização KEV, bloqueio sem
 aprovação, aprovação registrada, prompt-injection neutralizada,
 integridade e adulteração da hash-chain, relatório com evidência; na
 frente OffSec, bloqueio sem autorização escrita/fora do escopo/fora da
@@ -412,7 +454,11 @@ varredura sensível/404/POST/5xx e cada acesso na tela no tempo real;
 no painel, HTML escapado sem recurso externo e leitura do relatório;
 no webhook, env-only, mínimo de risco, HTTPS e falha declarada; na
 coleta SCP, dry-run sem conectar, bloqueio fora do escopo/injeção e
-hash do arquivo coletado.
+hash do arquivo coletado; no SIEM/EDR, formatos Wazuh/CEF/Defender,
+detecções e scan limpo sem falso positivo; no catálogo, categorias/
+lab-only/argv de versão seguro; no dashboard, governança, cards de
+todos os comandos, escape/máscara, snapshot 0600, servidor só
+localhost e refresh relendo as fontes.
 
 ## Segurança e LGPD
 

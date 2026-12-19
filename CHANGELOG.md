@@ -1,6 +1,19 @@
 # Changelog — DEXX Agente SOC
 
 ## 0.5.0 — 2026-12-19
+- Dashboard SOC visual (`dashboard.py` + comando `dashboard`):
+  central local em HTML autocontido (zero CDN, dado escapado,
+  segredo mascarado) com medidor de risco, alertas por severidade,
+  acessos web linha a linha, achados de logs e SIEM/EDR, resumo do
+  catálogo Kali, antes/depois da última rodada autônoma (ausência
+  declarada) e **todos os 19 comandos do agente em cards
+  copy-paste** com governança e limite. Snapshot `--saida
+  dashboard.html` (0600; sem fontes usa exemplos sintéticos
+  rotulados) ou `--servir PORTA` ao vivo relendo as fontes a cada
+  refresh. Governança igual a `logs`/`siem-edr` (autorização +
+  aprovador, auditoria hash-chain). Limites: servidor só localhost
+  (host externo recusado), sem autenticação além do bind local —
+  não expor a porta; snapshot estático.
 - Catálogo governado de ferramentas Kali (`catalogo.py` + comando
   `catalogo [--categoria X] [--json] [--sem-versao]`): categorias
   descoberta, varredura, web, TLS, DNS, SMB/LDAP, wireless, logs,
