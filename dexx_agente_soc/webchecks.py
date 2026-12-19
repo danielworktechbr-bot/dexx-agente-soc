@@ -21,6 +21,10 @@ PERFIS_WEB = {
 _CABECALHOS = ["strict-transport-security", "content-security-policy",
                "x-content-type-options", "x-frame-options",
                "referrer-policy", "permissions-policy"]
+# Coleta que falhou (timeout, conexão recusada, DNS...) NÃO é risco 0:
+# "não verificado" não é "seguro". 40 = atenção declarada, sem afirmar
+# vulnerabilidade — o erro real vai na evidência, nenhum dado é inventado.
+RISCO_INDISPONIVEL = 40
 
 
 @dataclass
@@ -212,8 +216,22 @@ class WebAgent:
                            {"perfil": plano.perfil, "alvo": plano.alvo, "dry_run": True,
                             "autorizacao_ref": plano.autorizacao_ref},
                            ["Revisar escopo/janela e só então executar com --executar."])
-        dados = runner(plano.alvo, **plano.opcoes) if runner else \
-            _REAIS[plano.perfil](plano.alvo, **plano.opcoes)
+        try:
+            dados = runner(plano.alvo, **plano.opcoes) if runner else \
+                _REAIS[plano.perfil](plano.alvo, **plano.opcoes)
+        except (OSError, http.client.HTTPException) as e:
+            # TimeoutError/ConnectionRefused/gaierror/SSLError são OSError.
+            # Erro de rede vira achado INDISPONÍVEL — nunca derruba a
+            # rodada autônoma nem vira dado inventado.
+            return self._indisponivel(plano, f"{type(e).__name__}: {e}")
+        if plano.perfil == "http" and isinstance(dados, dict) \
+                and "erro" in dados.get("http", {}) \
+                and "erro" in dados.get("https", {}):
+            # _http_real já captura por esquema; os dois fora do ar =
+            # indisponível, não "sem cabeçalhos de segurança".
+            return self._indisponivel(
+                plano, f"http: {dados['http']['erro']} · "
+                       f"https: {dados['https']['erro']}", dados=dados)
         risco, motivos = _ANALISADORES[plano.perfil](dados)
         self.audit.append("web_run", {"perfil": plano.perfil, "alvo": plano.alvo,
                                       "autorizacao_ref": plano.autorizacao_ref,
@@ -226,3 +244,35 @@ class WebAgent:
                        {"perfil": plano.perfil, "alvo": plano.alvo, "dry_run": False,
                         "autorizacao_ref": plano.autorizacao_ref, "dados": dados},
                        ["Corrigir os itens apontados e repetir na nova janela autorizada."])
+
+    def _indisponivel(self, plano, erro, dados=None):
+        """Falha de coleta declarada: erro real, risco de atenção, sem
+        inventar certificado/cabeçalho/registro que não foi coletado."""
+        detalhe = str(erro)[:300]
+        self.audit.append("web_indisponivel",
+                          {"perfil": plano.perfil, "alvo": plano.alvo,
+                           "autorizacao_ref": plano.autorizacao_ref,
+                           "aprovador": plano.aprovador,
+                           "risco": RISCO_INDISPONIVEL, "erro": detalhe})
+        evidencia = {"perfil": plano.perfil, "alvo": plano.alvo,
+                     "dry_run": False, "indisponivel": True,
+                     "autorizacao_ref": plano.autorizacao_ref,
+                     "erro": detalhe}
+        if dados is not None:
+            evidencia["dados"] = dados
+        return Finding(
+            f"web-{plano.perfil}",
+            f"Checagem {plano.perfil.upper()} INDISPONÍVEL — {plano.alvo}",
+            RISCO_INDISPONIVEL,
+            [f"Não consegui coletar {plano.perfil.upper()} de "
+             f"{plano.alvo}: {detalhe}.",
+             "Nenhum dado foi inventado: sem coleta, esta checagem fica "
+             "não verificada de propósito.",
+             f"Risco {RISCO_INDISPONIVEL}/100 = atenção por não ter "
+             "verificado; não é vulnerabilidade confirmada nem garantia "
+             "de segurança."],
+            evidencia,
+            ["Conferir se o alvo/serviço está no ar e acessível da "
+             "máquina do agente e repetir na janela autorizada.",
+             "Se esse serviço não deveria existir no alvo, remover o "
+             "perfil do plano aprovado em vez de ignorar o alerta."])
