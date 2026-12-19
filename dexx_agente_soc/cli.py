@@ -19,6 +19,9 @@ from .globalsoc import (GlobalSocBlocked, findings_globalsoc,
                        findings_globalsoc_ao_vivo)
 from .logs import LogsBlocked, findings_logs, monitorar_logs_tempo_real
 from .siem_edr import SiemEdrBlocked, findings_siem_edr
+from .catalogo import (CATEGORIAS, CatalogoBlocked, catalogo_texto,
+                       coletar_catalogo)
+import json as _json
 from .painel import painel_de_relatorio, salvar_painel
 from .webhook import WebhookBlocked, enviar_alerta_webhook
 from .coleta import ColetaBlocked, PlanoColeta, executar_coleta
@@ -181,6 +184,11 @@ def main(argv=None) -> int:
                          "DEXX_ALERTA_WEBHOOK_URL (token só por env)")
     se.add_argument("--painel", metavar="ARQUIVO.html",
                     help="gera painel visual local HTML dos achados")
+    ct = sub.add_parser("catalogo", help="catálogo governado de ferramentas Kali por categoria (descoberta, varredura, web, TLS, DNS, SMB/LDAP, wireless, logs, SIEM/EDR, threat intel, OSINT, forense, relatorio): só inventário local PATH+versão, nada executa contra alvo; sqlmap/hydra/john/hashcat/metasploit = somente lab pessoal")
+    ct.add_argument("--categoria", help="filtra uma categoria: " + ", ".join(CATEGORIAS))
+    ct.add_argument("--json", action="store_true", help="saída JSON")
+    ct.add_argument("--sem-versao", action="store_true",
+                    help="não consulta versão (só presença no PATH)")
     gv = sub.add_parser("globalsoc-ao-vivo", help="consulta a API local do GlobalSOC rodando e prioriza CVE (offline declara indisponível)")
     gv.add_argument("--url", default="",
                     help="padrão DEXX_GLOBALSOC_URL ou http://127.0.0.1:8000")
@@ -253,6 +261,18 @@ def main(argv=None) -> int:
               + r["motivo"])
         return 0 if r["valido"] else 2
     agent = Orchestrator()
+    if args.cmd == "catalogo":
+        try:
+            dados = coletar_catalogo(
+                categoria=args.categoria,
+                consultar_versao=not args.sem_versao)
+        except CatalogoBlocked as e:
+            print(f"BLOQUEADO: {e}", file=sys.stderr); return 2
+        agent.audit.append("catalogo_consultado", {
+            "categoria": args.categoria, **dados["resumo"]})
+        print(_json.dumps(dados, ensure_ascii=False, indent=2)
+              if args.json else catalogo_texto(dados))
+        return 0
     if args.cmd == "nmap-arquivo":
         try:
             texto = Path(args.arquivo).read_text(encoding="utf-8",
