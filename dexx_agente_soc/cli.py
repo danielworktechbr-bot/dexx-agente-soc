@@ -29,6 +29,9 @@ from .webhook import WebhookBlocked, enviar_alerta_webhook
 from .coleta import ColetaBlocked, PlanoColeta, executar_coleta
 from .assinatura import (assinar_relatorio, carregar_ou_criar_chave,
                          verificar_relatorio)
+from .pentest import (PERFIS_PENTEST, PentestErro,
+                      executar as executar_pentest, planejar as planejar_pentest,
+                      relatorio_markdown as relatorio_pentest)
 from pathlib import Path
 REGISTRO_PADRAO = Path.home() / '.dexx-agente-soc' / 'rastreio.json'
 DIR_PADRAO = Path.home() / '.dexx-agente-soc'
@@ -196,6 +199,17 @@ def main(argv=None) -> int:
                     help="padrão DEXX_GLOBALSOC_URL ou http://127.0.0.1:8000")
     gv.add_argument("--timeout", type=float, default=5.0)
     gv.add_argument("--limite", type=int, default=10)
+    pt = sub.add_parser("pentest", help="teste de segurança com perfil fixo (nmap/nuclei/ffuf): executa de verdade, salva evidência com SHA-256 e gera relatório PT-BR da saída real")
+    pt.add_argument("--perfil", default="reconhecimento",
+                    choices=sorted(PERFIS_PENTEST))
+    pt.add_argument("--alvo", required=True,
+                    help="host/IP, com :porta se precisar (ex.: 127.0.0.1:3000)")
+    pt.add_argument("--planejar", action="store_true",
+                    help="planejamento sem execução: só lista os comandos")
+    pt.add_argument("--evidencias", default="evidencias",
+                    help="pasta das evidências (padrão: evidencias/)")
+    pt.add_argument("--relatorio", metavar="ARQUIVO",
+                    help="salva o relatório Markdown neste arquivo")
     na = sub.add_parser("nmap-arquivo", help="parser estruturado de saída nmap já coletada (arquivo local, nenhuma varredura)")
     na.add_argument("arquivo", help="arquivo com saída -oN do nmap autorizado")
     va = sub.add_parser("verificar-assinatura", help="verifica relatório assinado (HMAC local)")
@@ -302,6 +316,21 @@ def main(argv=None) -> int:
             "categoria": args.categoria, **dados["resumo"]})
         print(_json.dumps(dados, ensure_ascii=False, indent=2)
               if args.json else catalogo_texto(dados))
+        return 0
+    if args.cmd == "pentest":
+        try:
+            plano = planejar_pentest(args.perfil, args.alvo)
+        except PentestErro as e:
+            print(f"ERRO: {e}", file=sys.stderr); return 2
+        resultado = executar_pentest(
+            plano, executar_real=not args.planejar,
+            diretorio_evidencias=None if args.planejar else args.evidencias,
+            audit=agent.audit)
+        texto = relatorio_pentest(resultado)
+        print(texto)
+        if args.relatorio:
+            Path(args.relatorio).write_text(texto, encoding="utf-8")
+            print(f"Relatório salvo em {args.relatorio}")
         return 0
     if args.cmd == "nmap-arquivo":
         try:
