@@ -389,12 +389,46 @@ autenticação além do bind local** — quem acessa a máquina/sessão
 local vê o dashboard, então não exponha a porta. Lê só os arquivos
 apontados; ausência de alerta não prova ausência de ataque.
 
+## Pentest com resultado real (perfil `pentest`)
+
+Teste de segurança direto, sem trava: informe o alvo, escolha um perfil
+fixo e a ferramenta real executa (nmap/nuclei/ffuf, argv montado pelo
+código, nunca shell). A saída real vira evidência em arquivo com SHA-256,
+registro na auditoria hash-chain e relatório em português simples —
+ferramenta ausente ou saída vazia são reportadas como são, nada é
+inventado, e linha de saída só vira conclusão depois de validação humana.
+
+Perfis fixos: `reconhecimento` (nmap portas/serviços), `web` (nuclei),
+`web-diretorios` (ffuf) e `completo` (nmap + nuclei).
+
+No Kali (ex.: ThinkPad x240 com Juice Shop local em `127.0.0.1:3000`):
+
+```bash
+git clone https://github.com/danielworktechbr-bot/dexx-agente-soc
+cd dexx-agente-soc
+# ferramentas dos perfis (nmap já vem no Kali):
+sudo apt install -y nmap nuclei ffuf
+
+# execução real contra o lab local: evidência + relatório
+python3 -m dexx_agente_soc pentest --perfil completo \
+  --alvo 127.0.0.1:3000 \
+  --evidencias evidencias --relatorio relatorio-pentest.md
+
+# só reconhecimento de portas/serviços:
+python3 -m dexx_agente_soc pentest --perfil reconhecimento --alvo 127.0.0.1
+
+# planejamento sem execução (só lista os comandos exatos):
+python3 -m dexx_agente_soc pentest --perfil completo \
+  --alvo 127.0.0.1:3000 --planejar
+```
+
 ## O que ele NÃO faz
 
-- Não escaneia sistema sem autorização escrita do dono, escopo definido,
-  janela e aprovação humana registrada — sem isso, bloqueia (testado).
-  Mesmo autorizado: só descoberta de portas/serviços via allowlist Kali,
-  nenhum exploit, exploração, bypass ou ataque.
+- Nas frentes `offsec`/`autonomo` (operação para cliente), não escaneia
+  sem autorização escrita do dono, escopo definido, janela e aprovação
+  humana registrada — sem isso, bloqueia (testado). O perfil `pentest`
+  acima é a ferramenta direta do dono: perfis fixos de descoberta/checagem
+  (nmap/nuclei/ffuf), nenhum exploit, exploração, bypass ou ataque.
 - Não melhora ataque, não gera payload, não automatiza abuso. Defensivo:
   detectar, priorizar, mitigar.
 - Score é heurística explicável — não é garantia de segurança nem prova
@@ -432,7 +466,7 @@ Requer Python 3.10+. Nenhuma dependência externa, nenhuma chave de API.
 python3 -m pytest tests/ -q
 ```
 
-151 testes: heurísticas do Verificador, priorização KEV, bloqueio sem
+159 testes: heurísticas do Verificador, priorização KEV, bloqueio sem
 aprovação, aprovação registrada, prompt-injection neutralizada,
 integridade e adulteração da hash-chain, relatório com evidência; na
 frente OffSec, bloqueio sem autorização escrita/fora do escopo/fora da
